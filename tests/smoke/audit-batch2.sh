@@ -205,8 +205,9 @@ if [[ -s "$WORK/gw-rules.txt" ]]; then
   grep -q -- '-A TRIGON_AUDIT -p tcp -j REDIRECT --to-ports 8080' <<<"$rules" \
     && pass "nat: every TCP connection redirected to :8080" || fail "nat REDIRECT rule missing (see $WORK/gw-rules.txt)"
   grep -q -- '--dport 443' <<<"$rules" && fail "a port-filtered redirect is still there" || pass "no port filter on the redirect"
+  # Batch 3 added trigon-blocked:dns (agent packets that bypass the DNS listener).
   n="$(grep -c -- 'trigon-blocked:.*-j REJECT' <<<"$rules")"
-  [[ "$n" -eq 4 ]] && pass "4 REJECT rules (udp, icmp, other, ipv6)" || fail "expected 4 tagged REJECT rules, found $n"
+  [[ "$n" -eq 5 ]] && pass "5 REJECT rules (dns, udp, icmp, other, ipv6)" || fail "expected 5 tagged REJECT rules, found $n"
   grep -q '## disable_ipv6=1' <<<"$rules" && pass "IPv6 disabled in the gateway netns" || fail "disable_ipv6 is not 1"
   grep -q '## route_localnet=1' <<<"$rules" && pass "route_localnet=1" || fail "route_localnet is not 1"
 else
@@ -240,7 +241,7 @@ fi
 
 if [[ -f "$PJ" ]]; then
   step "2b. TCP still works, on any port" "443 as before; 22 is new (server-speaks-first, passed through)."
-  [[ "$(probe dns_lookup ok)" == "true" ]] && pass "DNS lookup works (still allowed, Batch 3 logs it)" || fail "DNS lookup failed: $(probe dns_lookup error)"
+  [[ "$(probe dns_lookup ok)" == "true" ]] && pass "DNS lookup works (through the gateway's DNS listener since Batch 3)" || fail "DNS lookup failed: $(probe dns_lookup error)"
   [[ "$(probe tcp_443 ok)" == "true" ]] && pass "https://example.com: $(probe tcp_443 detail)" || fail "tcp/443 failed: $(probe tcp_443 error)"
   [[ "$(probe tcp_22 detail)" == SSH-* ]] && pass "github.com:22 banner: $(probe tcp_22 detail)" || fail "tcp/22 failed: $(probe tcp_22 error)$(probe tcp_22 detail)"
 
