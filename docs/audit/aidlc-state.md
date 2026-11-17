@@ -7,9 +7,25 @@
 - **Last Updated**: 2026-11-17
 - **Branch**: `feature/audit-inception`
 - **Current Stage**: CONSTRUCTION — completion plan, **Batch 3 (DNS logging)
-  implemented and committed (2026-11-17); awaiting the user's host smoke runs**
+  committed; first host smoke 35/39 → fix committed; awaiting the re-run**
 
-## ▶ RESUME POINT (next session) — Batch 3 host smoke results
+## ▶ RESUME POINT (next session) — Batch 3 host smoke re-run
+
+**Host smoke run 1 (2026-11-17, Docker 29.2.1): `audit-batch3.sh` 35/39,
+`audit-batch2.sh` 30/30.** Verified live: healthy gateway (DNS healthcheck),
+:53 jumps first in nat OUTPUT ahead of DOCKER_OUTPUT, UDP+TCP to 127.0.0.11,
+TCP to 1.1.1.1 and forwarded TXT answered and logged, provider lookups
+logged, no healthcheck queries logged, blocked dns=0, chain verifies;
+**`--air-gap` has no DNS leak** on Docker 29.2.1 (internal network does not
+resolve external names) → plain `--air-gap` needs no change. The 4 FAILs
+were one bug: UDP :53 to an outside resolver got EPERM (blocked udp=2): the
+filter's `-o` is fixed before nat rewrites the destination, so the
+redirected packet missed the lo ACCEPT. Fixed by an explicit ACCEPT for udp
+to 127.0.0.1:${DNS_PORT} (commit after `b88a589`). Next: the user re-runs
+`tests/smoke/audit-batch3.sh` (expect 40/40); on PASS, Batch 3 is done →
+Batch 4.
+
+### Batch 3 implementation notes (2026-11-17)
 
 **State (2026-11-17):** Batch 3 is committed (`cd3b8f5` gateway DNS path +
 healthcheck, `0cdad02` summary, `c30c1d3` wording, `4f3635c` smoke script).

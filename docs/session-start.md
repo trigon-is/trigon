@@ -37,10 +37,10 @@ var injection in the launch script.
 
 ### Recent changes (2026-11-17) — M7 `--audit` Batch 3 implemented, not yet live-verified
 
-- **▶ Next session: Batch 3 host smoke results.** Read the RESUME POINT at the
-  top of `docs/audit/aidlc-state.md`. The user runs
-  `tests/smoke/audit-batch3.sh` (and `audit-batch2.sh` as a regression) on
-  the host; no image rebuild expected.
+- **▶ Next session: Batch 3 smoke re-run.** First host run 35/39 (UDP DNS to
+  an outside resolver refused; fixed) and Batch 2 regression 30/30; no
+  `--air-gap` DNS leak on Docker 29.2.1. Read the RESUME POINT at the top of
+  `docs/audit/aidlc-state.md`; the user re-runs `tests/smoke/audit-batch3.sh`.
 - Batch 3: agent udp/tcp :53 to any address is REDIRECTed (nat insert ahead
   of Docker's `DOCKER_OUTPUT`) to a mitmproxy dns-mode listener on
   127.0.0.1:5353, which resolves via Docker's resolver itself; one chained

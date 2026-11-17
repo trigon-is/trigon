@@ -485,3 +485,23 @@ So everything looks good right ?"
 **Context**: CONSTRUCTION — Batch 3 implemented; awaiting the user's host smoke runs.
 
 ---
+
+## Construction — Batch 3 host smoke run: 35/39 (UDP to an outside resolver refused)
+**Timestamp**: 2026-11-17
+**User Input**: "Ok, I ran the two scripts, it seems like there where some tests failing on batch3 script: [pasted `tests/smoke/audit-batch3.sh` run: docker 29.2.1; preflight PASS; 1 session exited 0; 1b PASS healthy, :53 jumps first in nat OUTPUT and before DOCKER_OUTPUT, TRIGON_DNS redirects udp+tcp to :5353, no :53 ACCEPT, 127.0.0.11 REJECT, 4 IPv4 REJECT rules, mitmdump dns@127.0.0.1:5353; 2 PASS probe ran (uid 1000), github.com resolves, https://example.com 200; FAIL A example.com via 1.1.1.1: Operation not permitted (errno 1); 2b libc unique: No address associated with hostname (errno -5); PASS UDP to 127.0.0.11, TCP to 127.0.0.11, TCP to 1.1.1.1, TXT forwarded; FAIL UDP to 1.1.1.1 got no answer: Operation not permitted (errno 1) after 0.0s; 3 PASS log, libc/udp-embedded/tcp-embedded/tcp-outside/txt logged, A example.com with answers, provider lookups logged, no healthcheck queries, 17 dns records, blocked record last, counters read, blocked dns=0, summary DNS queries 17 (10 unique names); FAIL no dns record for udp-outside-t981af083.example.com; FAIL summary does not list udp-outside-t981af083; 3b PASS verified — 31 records; 4 PASS internal network does not resolve external names (no --air-gap DNS leak on this Docker); 5 PASS nothing left; Result: 35 passed, 4 failed, 0 skipped. Then `tests/smoke/audit-batch2.sh`: 30 passed, 0 failed, 0 skipped (5 REJECT rules, DNS lookup via the gateway, summary Blocked: dns 0, icmp 1, ipv6 0, other 0, udp 2)]
+
+What do you make of this ?"
+**AI Response**: All four FAILs are one cause: UDP :53 to an outside address (1.1.1.1) is refused with EPERM instead of being answered by the gateway. Diagnosis: the nat REDIRECT does happen, but netfilter fixes the hook's output interface when the OUTPUT hook starts (eth0, from the original route to 1.1.1.1), so the filter's `-o lo -j ACCEPT` does not match the redirected packet; TCP survives through `-p tcp -j ACCEPT`, UDP falls through to the `trigon-blocked:udp` REJECT. Fails closed (refused, not leaked), so no hole; but the docs promise such queries are answered. Proposed fix: one filter ACCEPT for udp to 127.0.0.1:<DNS_PORT> before the UDP REJECT, plus bats case and a host re-run. Asked the user whether to apply it. Also: no `--air-gap` DNS leak on Docker 29.2.1; Batch 2 regression 30/30.
+**Context**: CONSTRUCTION — Batch 3 host smoke 35/39; fix proposed, awaiting the user's go-ahead.
+
+---
+
+## Construction — Batch 3: outside-resolver UDP fix
+**Timestamp**: 2026-11-17
+**User Input**: "I ran the test you suggested: [pasted `tail -1` of the Batch 3 smoke log: the blocked record, `"udp":{"bytes":136,"packets":2}`, dns/icmp/ipv6/other 0]
+
+What's next. can we finish batch3 ? Is there an elegant solution to the failures ?"
+**AI Response**: udp=2 confirms the diagnosis (the two probes to 1.1.1.1:53). Fix: one filter rule `-d 127.0.0.1 -p udp --dport ${DNS_PORT} -j ACCEPT` before the UDP REJECT — named by the listener's address rather than `conntrack --ctstate DNAT`, which Docker's own DNAT would also match; whatever matches lands on the listener and is logged. Added to bats (rule + order + DNS_PORT), the smoke script's 1b check, and design §3.1. Checks: 73/73 bats, unit tests OK, shellcheck clean, smoke script vs fake docker 40/40. Updated aidlc-state and session-start. Next: the user re-runs `tests/smoke/audit-batch3.sh`; Batch 3 is done when it passes.
+**Context**: CONSTRUCTION — Batch 3 fix committed; awaiting the smoke re-run.
+
+---
