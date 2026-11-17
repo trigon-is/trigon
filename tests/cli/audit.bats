@@ -224,9 +224,10 @@ gw_sysctls() {
   grep -q -- '-t nat -A TRIGON_AUDIT -p tcp -j REDIRECT' "$ep"
   ! grep -q -- '--dport 443' "$ep"
   # lo and uid 0 are exempt before the redirect / the rejects
-  [ "$(grep -n 'TRIGON_AUDIT -o lo -j RETURN' "$ep" | cut -d: -f1)" -lt "$(grep -n 'j REDIRECT' "$ep" | cut -d: -f1)" ]
+  [ "$(grep -n 'TRIGON_AUDIT -o lo -j RETURN' "$ep" | cut -d: -f1)" -lt "$(grep -n 'TRIGON_AUDIT -p tcp -j REDIRECT' "$ep" | cut -d: -f1)" ]
   [ "$(grep -n '^iptables -A TRIGON_EGRESS -o lo -j ACCEPT' "$ep" | cut -d: -f1)" -lt "$(grep -n 'trigon-blocked:udp' "$ep" | cut -d: -f1)" ]
-  grep -q -- '-p udp --dport 53 -j ACCEPT' "$ep"
+  # DNS is redirected and logged now, not accepted (Batch 3)
+  ! grep -q -- '--dport 53 -j ACCEPT' "$ep"
   grep -q -- 'trigon-blocked:other -j REJECT' "$ep"
   grep -q -- '^ip6tables -A TRIGON_EGRESS -m comment --comment trigon-blocked:ipv6 -j REJECT' "$ep"
   # REJECT, never DROP: clients must fall back to TCP at once
@@ -270,7 +271,129 @@ run_entrypoint() {
   # each chain is filled before it is hooked into OUTPUT
   [ "$(grep -n 'trigon-blocked:other' "$GW_LOG" | cut -d: -f1)" -lt "$(grep -n '^iptables -A OUTPUT' "$GW_LOG" | cut -d: -f1)" ]
   [ "$(grep -n 'trigon-blocked:ipv6' "$GW_LOG" | cut -d: -f1)" -lt "$(grep -n '^ip6tables -A OUTPUT' "$GW_LOG" | cut -d: -f1)" ]
-  [ "$(grep -c 'REJECT' "$GW_LOG")" -eq 4 ]
+  [ "$(grep -c 'REJECT' "$GW_LOG")" -eq 5 ]
+}
+
+# ── Batch 3: DNS through the gateway's DNS listener ──────────────────────────
+
+@test "the gateway entrypoint redirects agent DNS ahead of Docker's resolver rule" {
+  gw_fakes
+  IPV6_OFF=1 run_entrypoint
+  [ "$status" -eq 0 ]
+  # udp and tcp :53, any destination, INSERTED at the top of nat OUTPUT (Docker's
+  # `-d 127.0.0.11 -j DOCKER_OUTPUT` is already there), never appended
+  grep -qx 'iptables -t nat -I OUTPUT 1 -p udp --dport 53 -j TRIGON_DNS' "$GW_LOG"
+  grep -qx 'iptables -t nat -I OUTPUT 1 -p tcp --dport 53 -j TRIGON_DNS' "$GW_LOG"
+  ! grep -q -- '-A OUTPUT .*--dport 53' "$GW_LOG"
+  grep -qx 'iptables -t nat -A TRIGON_DNS -p udp -j REDIRECT --to-port 5353' "$GW_LOG"
+  grep -qx 'iptables -t nat -A TRIGON_DNS -p tcp -j REDIRECT --to-port 5353' "$GW_LOG"
+  line() { grep -n -- "$1" "$GW_LOG" | head -1 | cut -d: -f1; }
+  # mitmproxy's own lookups (uid 0) are exempt; loopback is NOT (127.0.0.11 is on lo)
+  [ "$(line 'TRIGON_DNS -m owner --uid-owner 0 -j RETURN')" -lt "$(line 'TRIGON_DNS -p udp -j REDIRECT')" ]
+  ! grep -q 'TRIGON_DNS -o lo' "$GW_LOG"
+  # the chain is filled before anything jumps to it
+  [ "$(line 'TRIGON_DNS -p tcp -j REDIRECT')" -lt "$(line 'nat -I OUTPUT 1')" ]
+}
+
+@test "the gateway filter refuses DNS that bypassed the listener and no longer accepts udp/53" {
+  gw_fakes
+  IPV6_OFF=1 run_entrypoint
+  [ "$status" -eq 0 ]
+  ! grep -q -- '--dport 53 -j ACCEPT' "$GW_LOG"
+  grep -qx 'iptables -A TRIGON_EGRESS -d 127.0.0.11 -m comment --comment trigon-blocked:dns -j REJECT --reject-with icmp-port-unreachable' "$GW_LOG"
+  line() { grep -n -- "$1" "$GW_LOG" | head -1 | cut -d: -f1; }
+  # after the uid-0 accept (mitmproxy's own lookups), before the lo accept
+  [ "$(line 'TRIGON_EGRESS -m owner --uid-owner 0 -j ACCEPT')" -lt "$(line 'trigon-blocked:dns')" ]
+  [ "$(line 'trigon-blocked:dns')" -lt "$(line 'TRIGON_EGRESS -o lo -j ACCEPT')" ]
+}
+
+@test "mitmdump runs a DNS listener on the redirect port, bound to loopback" {
+  gw_fakes
+  IPV6_OFF=1 run_entrypoint
+  [ "$status" -eq 0 ]
+  cmd="$(grep '^mitmdump ' "$GW_LOG")"
+  [[ "$cmd" == *"--mode transparent --mode dns@127.0.0.1:5353 "* ]]
+  [[ "$cmd" == *"--listen-port 8080 "* ]]
+  [[ "$cmd" == *"-s /opt/audit/audit_addon.py"* ]]
+  # one setting moves the redirect and the listener together
+  gw_fakes
+  DNS_PORT=5454 IPV6_OFF=1 run_entrypoint
+  [ "$status" -eq 0 ]
+  grep -qx 'iptables -t nat -A TRIGON_DNS -p udp -j REDIRECT --to-port 5454' "$GW_LOG"
+  grep -q -- '--mode dns@127.0.0.1:5454 ' "$GW_LOG"
+}
+
+@test "the gateway healthcheck runs the bind-mounted healthcheck.py" {
+  capture_fragments
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run "$TRIGON" "$PROJ" --audit
+  [ "$status" -eq 0 ]
+  grep -q '^      - .*/compose/audit/healthcheck.py:/opt/audit/healthcheck.py:ro$' "$FRAGS"
+  grep -qF '      test: ["CMD", "python3", "/opt/audit/healthcheck.py"]' "$FRAGS"
+  ! grep -q 'create_connection' "$FRAGS"    # the TCP-only check is gone
+  grep -q 'condition: service_healthy' "$FRAGS"
+}
+
+# Fake gateway listeners for healthcheck.py: a TCP listener plus a UDP DNS
+# responder that answers like the addon (marker), like a plain resolver
+# (NXDOMAIN, no marker), or not at all.
+fake_listeners() {
+  python3 - "$1" "$2" "$3" <<'PY' &
+import socket, struct, sys, threading
+tcp_port, dns_port, how = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+t = socket.socket()
+t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+t.bind(("127.0.0.1", tcp_port))
+t.listen(5)
+def accept():
+    while True:
+        t.accept()[0].close()
+threading.Thread(target=accept, daemon=True).start()
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.bind(("127.0.0.1", dns_port))
+while True:
+    q, peer = u.recvfrom(512)
+    if how == "silent":
+        continue
+    if how == "addon":
+        txt = b"trigon-audit-ok"
+        ans = b"\xc0\x0c" + struct.pack("!HHIH", 16, 1, 0, len(txt) + 1) + bytes([len(txt)]) + txt
+        u.sendto(q[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0) + q[12:] + ans, peer)
+    else:
+        u.sendto(q[:2] + struct.pack("!HHHHH", 0x8183, 1, 0, 0, 0) + q[12:], peer)
+PY
+  FAKE_PID=$!
+  sleep 0.5
+}
+
+run_healthcheck() {
+  MITM_PORT="$1" DNS_PORT="$2" run python3 "$REPO/compose/audit/healthcheck.py"
+}
+
+@test "healthcheck: healthy when the DNS answer comes from the addon" {
+  fake_listeners 28080 25353 addon
+  run_healthcheck 28080 25353
+  kill "$FAKE_PID"
+  [ "$status" -eq 0 ]
+}
+
+@test "healthcheck fails closed: a resolver without the addon is not healthy" {
+  fake_listeners 28081 25354 resolver
+  run_healthcheck 28081 25354
+  kill "$FAKE_PID"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"not with the audit addon's marker"* ]]
+}
+
+@test "healthcheck fails closed: no DNS answer, or no listener at all" {
+  fake_listeners 28082 25355 silent
+  run_healthcheck 28082 25355
+  kill "$FAKE_PID"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"DNS listener 127.0.0.1:25355"* ]]
+  wait "$FAKE_PID" 2>/dev/null || true
+  run_healthcheck 28082 25355               # nothing listening on either port now
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"transparent listener :28082"* ]]
 }
 
 @test "the gateway entrypoint refuses to start while IPv6 is on" {
@@ -362,3 +485,4 @@ run_entrypoint() {
   grep -q "Total requests:      2" "$sum"      # the blocked record is not a request
   grep -q "Blocked (packets):   icmp 3, udp 12" "$sum"
 }
+

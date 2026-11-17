@@ -833,8 +833,10 @@ fi
 # Enforced egress gateway: the agent shares the audit-gw netns
 # (network_mode: service:audit-gw) and cannot route around it. Every outbound
 # TCP connection is transparently redirected to mitmproxy in the sidecar and
-# logged; everything else (UDP incl. QUIC, ICMP, IPv6) is rejected and counted,
-# except DNS, which is not logged yet (compose/audit/entrypoint.sh, G6). Default depth is destination-only (SNI + bytes);
+# logged; every DNS query (udp/tcp :53, any resolver) goes to mitmproxy's DNS
+# listener and is logged by name; everything else (UDP incl. QUIC, ICMP, IPv6)
+# is rejected and counted (compose/audit/entrypoint.sh, G6). Default depth is
+# destination-only (SNI + bytes);
 # --audit-decrypt adds TLS interception for CA-accepting (honest) flows. See
 # docs/audit-design.md. NET_ADMIN is scoped to the sidecar (NFR-9); the log lives
 # in a sidecar-only dir the agent cannot reach (NFR-4).
@@ -935,6 +937,7 @@ if [[ $AUDIT -eq 1 ]]; then
     echo "    volumes:"
     echo "      - ${COMPOSE_DIR}/audit/entrypoint.sh:/opt/audit/entrypoint.sh:ro"
     echo "      - ${COMPOSE_DIR}/audit/audit_addon.py:/opt/audit/audit_addon.py:ro"
+    echo "      - ${COMPOSE_DIR}/audit/healthcheck.py:/opt/audit/healthcheck.py:ro"
     echo "      - ${AUDIT_WORK_DIR}:/audit-log"
     # --air-gap makes the air-gap fragment place audit-gw on the internal net
     # (no egress); otherwise it needs host reachability for host-gateway routes.
@@ -942,8 +945,10 @@ if [[ $AUDIT -eq 1 ]]; then
       echo "    extra_hosts:"
       echo "      - \"host.docker.internal:host-gateway\""
     fi
+    # Healthy = the TCP listener accepts AND the DNS listener answers through
+    # the addon, so the agent never starts with DNS unaudited (NFR-5).
     echo "    healthcheck:"
-    echo "      test: [\"CMD-SHELL\", \"python3 -c \\\"import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()\\\"\"]"
+    echo "      test: [\"CMD\", \"python3\", \"/opt/audit/healthcheck.py\"]"
     echo "      interval: 2s"
     echo "      timeout: 3s"
     echo "      retries: 30"

@@ -19,6 +19,11 @@ Two depth modes, selected by $AUDIT_DECRYPT:
 
 Every TCP connection reaches the addon, whatever its port; the gateway's
 filter rules REJECT the rest (UDP incl. QUIC, ICMP, IPv6, other protocols).
+DNS (udp/tcp :53 to any resolver) is redirected to mitmproxy's dns-mode
+listener; each query becomes one `type="dns"` record (qname, qtype, and the
+rcode + answer IPs when mitmproxy resolved it itself), written when the query
+arrives, before anything is forwarded. Query names can carry data (DNS
+tunnelling) — that is why they are logged in full.
 At shutdown the addon reads those REJECT counters and appends one
 `type="blocked"` record, so the log also says how much was refused.
 
@@ -52,10 +57,10 @@ import threading
 import time
 
 try:  # mitmproxy is only present inside the sidecar; guarded so host tests can
-    from mitmproxy import ctx, http, tcp  # import the pure helpers below.
+    from mitmproxy import ctx, dns, http, tcp  # import the pure helpers below.
     from mitmproxy.proxy.layers.tls import parse_client_hello
 except ImportError:  # pragma: no cover
-    ctx = http = tcp = parse_client_hello = None  # type: ignore
+    ctx = dns = http = tcp = parse_client_hello = None  # type: ignore
 
 SCHEMA_VERSION = 2
 # `prev` of the first record in a log. Must match lib/audit_summary.py.
@@ -72,6 +77,17 @@ BLOCKED_LISTINGS = (
     ["iptables", "-w", "-n", "-v", "-x", "-L", "TRIGON_EGRESS"],
     ["ip6tables", "-w", "-n", "-v", "-x", "-L", "TRIGON_EGRESS"],
 )
+# The gateway healthcheck (compose/audit/healthcheck.py) asks for this TXT
+# record; the addon answers it itself, so a healthy gateway proves the addon is
+# loaded and seeing DNS. The answer never leaves the gateway — not egress, not
+# logged — whoever asks.
+HEALTHCHECK_QNAME = "trigon-healthcheck.invalid"
+HEALTHCHECK_TXT = "trigon-audit-ok"
+DNS_TYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT",
+             28: "AAAA", 33: "SRV", 64: "SVCB", 65: "HTTPS", 255: "ANY"}
+DNS_RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN",
+              4: "NOTIMP", 5: "REFUSED"}
+TYPE_A, TYPE_TXT, TYPE_AAAA = 1, 16, 28
 
 
 def _iso_now() -> str:
@@ -159,6 +175,66 @@ def blocked_record(run=subprocess.run) -> dict:
     return record
 
 
+def dns_type_name(qtype: int) -> str:
+    return DNS_TYPES.get(qtype, "TYPE%d" % qtype)   # RFC 3597 style otherwise
+
+
+def answer_ips(answers) -> list:
+    """The A/AAAA addresses in a list of resource records (others skipped)."""
+    ips = []
+    for rr in answers or []:
+        if rr.type == TYPE_A and len(rr.data) == 4:
+            ips.append(str(ipaddress.IPv4Address(rr.data)))
+        elif rr.type == TYPE_AAAA and len(rr.data) == 16:
+            ips.append(str(ipaddress.IPv6Address(rr.data)))
+    return ips
+
+
+def is_healthcheck(request) -> bool:
+    """The healthcheck's own query (exact name and type, one question)."""
+    qs = request.questions
+    return len(qs) == 1 and qs[0].name == HEALTHCHECK_QNAME and qs[0].type == TYPE_TXT
+
+
+def dns_record(flow) -> dict:
+    """One `type="dns"` record for a query, as known when it arrives.
+
+    By then mitmproxy's resolver has answered A/AAAA itself (rcode + answer
+    IPs, or `error`); other types are about to be forwarded to `upstream`.
+    Every question is kept — a query can carry more than one. `bytes_out` is
+    the query's wire size: data can hide outside the name, in a forwarded
+    query's other sections, and an oversized query shows up there.
+    """
+    req = flow.request
+    questions = req.questions
+    record = {
+        "ts": _iso_now(),
+        "type": "dns",
+        "transport": getattr(flow.client_conn, "transport_protocol", "") or "",
+        "qname": questions[0].name if questions else "",
+        "qtype": dns_type_name(questions[0].type) if questions else "",
+    }
+    if len(questions) > 1:
+        record["questions"] = [{"qname": q.name, "qtype": dns_type_name(q.type)}
+                               for q in questions]
+    if req.op_code:
+        record["opcode"] = req.op_code
+    try:
+        record["bytes_out"] = len(req.packed)
+    except Exception:   # an unpackable message still gets its record
+        record["bytes_out"] = 0
+    if flow.error:
+        record["error"] = flow.error.msg
+    elif flow.response:
+        code = flow.response.response_code
+        record["rcode"] = DNS_RCODES.get(code, "RCODE%d" % code)
+        record["answers"] = answer_ips(flow.response.answers)
+    else:
+        addr = flow.server_conn.address
+        record["upstream"] = "%s:%s" % addr if addr else ""
+    return record
+
+
 class AuditLogger:
     def __init__(self) -> None:
         self.log_path = os.environ.get("AUDIT_LOG_FILE", "/audit-log/session.jsonl")
@@ -241,6 +317,21 @@ class AuditLogger:
             "bytes_out": 0,
             "bytes_in": 0,
         })
+
+    # ── DNS (the dns-mode listener all agent :53 traffic is redirected to) ───
+    # mitmproxy's own DnsResolver addon runs before this one, so A/AAAA queries
+    # are already answered here; other types are forwarded after this hook
+    # returns. Logging here, not at the response, means a forwarded query that
+    # never gets an answer — or that reuses an earlier query's id — is logged
+    # all the same. One record per query message, retransmissions included.
+    def dns_request(self, flow) -> None:
+        if is_healthcheck(flow.request):
+            txt = HEALTHCHECK_TXT.encode("ascii")
+            flow.error = None
+            flow.response = flow.request.succeed([dns.ResourceRecord(
+                HEALTHCHECK_QNAME, TYPE_TXT, 1, 0, bytes([len(txt)]) + txt)])
+            return
+        self._emit(dns_record(flow))
 
     # ── passthrough / raw TCP (destination-only, or non-HTTP decrypt flows) ───
     def _state(self, flow: tcp.TCPFlow) -> dict:

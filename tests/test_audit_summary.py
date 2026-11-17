@@ -17,10 +17,12 @@ import json
 import os
 import random
 import re
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as NS
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
@@ -28,6 +30,7 @@ sys.path.insert(0, str(REPO / "compose" / "audit"))
 
 import audit_summary  # noqa: E402
 import audit_addon    # noqa: E402
+import healthcheck    # noqa: E402
 
 
 def make_record(rng, mode=None):
@@ -412,7 +415,7 @@ class TestBlockedRecord(unittest.TestCase):
         # The comments are the only link between the rules and the counters.
         script = (REPO / "compose" / "audit" / "entrypoint.sh").read_text()
         tags = set(re.findall(r"--comment trigon-blocked:([a-z0-9]+)", script))
-        self.assertEqual(tags, {"udp", "icmp", "other", "ipv6"})
+        self.assertEqual(tags, {"udp", "icmp", "other", "ipv6", "dns"})
         for cmd in audit_addon.BLOCKED_LISTINGS:
             self.assertIn("-L TRIGON_EGRESS", " ".join(cmd))
             self.assertIn("%s -N TRIGON_EGRESS" % cmd[0], script)
@@ -483,6 +486,153 @@ class TestBlockedRecord(unittest.TestCase):
     def test_logs_without_a_blocked_record_say_nothing_about_it(self):
         report = audit_summary.format_summary(audit_summary.summarize([]))
         self.assertNotIn("Blocked", report)
+
+
+# ── Batch 3: DNS ──────────────────────────────────────────────────────────────
+def fake_dns_flow(questions, response=None, error=None, upstream=None,
+                  transport="udp", op_code=0, packed=b"x" * 29):
+    """A stand-in for mitmproxy's DNSFlow with just what dns_record reads."""
+    qs = [NS(name=n, type=t) for n, t in questions]
+    if isinstance(packed, Exception):
+        # `packed` is a property on the real Message; a failing one needs a class.
+        def boom(_self):
+            raise packed
+        req = type("Req", (), {"packed": property(boom)})()
+        req.questions, req.op_code = qs, op_code
+    else:
+        req = NS(questions=qs, op_code=op_code, packed=packed)
+    return NS(request=req, response=response,
+              error=NS(msg=error) if error else None,
+              client_conn=NS(transport_protocol=transport),
+              server_conn=NS(address=upstream))
+
+
+def rr(qtype, data):
+    return NS(type=qtype, data=data)
+
+
+class TestDnsRecord(unittest.TestCase):
+    """Batch 3: one chained `type: "dns"` record per query."""
+
+    def test_answered_query_has_rcode_and_answer_ips(self):
+        resp = NS(response_code=0, answers=[
+            rr(1, bytes([93, 184, 215, 14])),
+            rr(5, b"\x03www\x00"),                         # CNAME: not an IP, skipped
+            rr(28, bytes(15) + b"\x01")])
+        rec = audit_addon.dns_record(fake_dns_flow([("example.com", 1)], response=resp))
+        self.assertEqual(rec["type"], "dns")
+        self.assertEqual((rec["qname"], rec["qtype"], rec["transport"]), ("example.com", "A", "udp"))
+        self.assertEqual(rec["rcode"], "NOERROR")
+        self.assertEqual(rec["answers"], ["93.184.215.14", "::1"])
+        self.assertEqual(rec["bytes_out"], 29)
+        self.assertNotIn("upstream", rec)
+        self.assertNotIn("questions", rec)
+
+    def test_nxdomain_and_unknown_codes_are_named(self):
+        rec = audit_addon.dns_record(fake_dns_flow(
+            [("x.invalid", 1)], response=NS(response_code=3, answers=[])))
+        self.assertEqual((rec["rcode"], rec["answers"]), ("NXDOMAIN", []))
+        rec = audit_addon.dns_record(fake_dns_flow(
+            [("x", 99)], response=NS(response_code=9, answers=[])))
+        self.assertEqual((rec["qtype"], rec["rcode"]), ("TYPE99", "RCODE9"))
+
+    def test_forwarded_query_is_logged_before_any_answer(self):
+        rec = audit_addon.dns_record(fake_dns_flow(
+            [("secret.evil.example", 16)], upstream=("127.0.0.11", 53), transport="tcp"))
+        self.assertEqual(rec["qtype"], "TXT")
+        self.assertEqual(rec["upstream"], "127.0.0.11:53")
+        self.assertEqual(rec["transport"], "tcp")
+        self.assertNotIn("rcode", rec)
+
+    def test_error_is_recorded(self):
+        rec = audit_addon.dns_record(fake_dns_flow(
+            [("a.example", 1)], error="Cannot resolve, dns_name_servers unknown."))
+        self.assertIn("dns_name_servers unknown", rec["error"])
+
+    def test_every_question_is_kept(self):
+        rec = audit_addon.dns_record(fake_dns_flow(
+            [("a.example", 1), ("data1.evil.example", 16)], upstream=("127.0.0.11", 53)))
+        self.assertEqual(rec["qname"], "a.example")
+        self.assertEqual(rec["questions"], [{"qname": "a.example", "qtype": "A"},
+                                            {"qname": "data1.evil.example", "qtype": "TXT"}])
+        rec = audit_addon.dns_record(fake_dns_flow([], upstream=("127.0.0.11", 53), op_code=5))
+        self.assertEqual((rec["qname"], rec["qtype"], rec["opcode"]), ("", "", 5))
+
+    def test_unpackable_query_still_gets_a_record(self):
+        rec = audit_addon.dns_record(fake_dns_flow(
+            [("a.example", 1)], upstream=("127.0.0.11", 53), packed=ValueError("bad")))
+        self.assertEqual(rec["bytes_out"], 0)
+
+    def test_healthcheck_match_is_exact(self):
+        hc = audit_addon.HEALTHCHECK_QNAME
+        self.assertTrue(audit_addon.is_healthcheck(fake_dns_flow([(hc, 16)]).request))
+        for qs in ([(hc, 1)], [(hc.upper(), 16)], [(hc + ".x", 16)],
+                   [(hc, 16), ("data.evil.example", 1)], []):
+            self.assertFalse(audit_addon.is_healthcheck(fake_dns_flow(qs).request), qs)
+
+    def _logger(self):
+        logger = audit_addon.AuditLogger()
+        logger._fh = io.StringIO()
+        return logger
+
+    def test_healthcheck_is_answered_locally_and_not_logged(self):
+        built = []
+        fake_dns = NS(ResourceRecord=lambda *a: built.append(a) or ("rr",) + a)
+        real, audit_addon.dns = audit_addon.dns, fake_dns
+        try:
+            flow = fake_dns_flow([(audit_addon.HEALTHCHECK_QNAME, 16)],
+                                 error="Cannot resolve, dns_name_servers unknown.")
+            flow.request.succeed = lambda answers: NS(answers=answers)
+            logger = self._logger()
+            logger.dns_request(flow)
+        finally:
+            audit_addon.dns = real
+        self.assertEqual(logger._fh.getvalue(), "")
+        self.assertIsNone(flow.error)          # answered even with no name servers
+        name, qtype, klass, ttl, data = built[0]
+        self.assertEqual((name, qtype, klass), (audit_addon.HEALTHCHECK_QNAME, 16, 1))
+        self.assertEqual(data, b"\x0f" + audit_addon.HEALTHCHECK_TXT.encode())
+
+    def test_other_queries_are_logged_and_chained(self):
+        logger = self._logger()
+        logger.dns_request(fake_dns_flow([("c2VjcmV0.evil.example", 1)],
+                                         response=NS(response_code=3, answers=[])))
+        logger.dns_request(fake_dns_flow([("x.example", 16)], upstream=("127.0.0.11", 53)))
+        text = logger._fh.getvalue()
+        self.assertTrue(audit_summary.verify_chain(text)["ok"])
+        recs = [json.loads(l) for l in text.splitlines()]
+        self.assertEqual([r["qname"] for r in recs], ["c2VjcmV0.evil.example", "x.example"])
+
+    def test_addon_and_healthcheck_agree_on_the_sentinel(self):
+        self.assertEqual(audit_addon.HEALTHCHECK_QNAME, healthcheck.HEALTHCHECK_QNAME)
+        self.assertEqual(audit_addon.HEALTHCHECK_TXT, healthcheck.HEALTHCHECK_TXT)
+        self.assertEqual(audit_addon.TYPE_TXT, healthcheck.TYPE_TXT)
+
+
+class TestHealthcheck(unittest.TestCase):
+    """compose/audit/healthcheck.py: healthy only if the addon answered."""
+
+    def reply(self, qid, rcode=0, ancount=1, marker=healthcheck.HEALTHCHECK_TXT):
+        flags = 0x8180 | rcode
+        q = healthcheck.dns_query(qid, healthcheck.HEALTHCHECK_QNAME, 16)[12:]
+        answer = b"\xc0\x0c" + struct.pack("!HHIH", 16, 1, 0, len(marker) + 1) \
+            + bytes([len(marker)]) + marker.encode()
+        return struct.pack("!HHHHHH", qid, flags, 1, ancount, 0, 0) + q + answer
+
+    def test_query_is_well_formed(self):
+        q = healthcheck.dns_query(0x1234, "trigon-healthcheck.invalid", 16)
+        qid, flags, qd, an, ns, ar = struct.unpack_from("!HHHHHH", q)
+        self.assertEqual((qid, flags, qd, an, ns, ar), (0x1234, 0x0100, 1, 0, 0, 0))
+        self.assertEqual(q[12:], b"\x12trigon-healthcheck\x07invalid\x00\x00\x10\x00\x01")
+
+    def test_only_the_addons_answer_counts(self):
+        self.assertTrue(healthcheck.answered_by_addon(self.reply(7), 7))
+        self.assertFalse(healthcheck.answered_by_addon(self.reply(7), 8))           # wrong id
+        self.assertFalse(healthcheck.answered_by_addon(self.reply(7, rcode=3, ancount=0), 7))
+        self.assertFalse(healthcheck.answered_by_addon(self.reply(7, marker="other"), 7))
+        self.assertFalse(healthcheck.answered_by_addon(b"\x00\x07", 7))             # short
+        query = healthcheck.dns_query(7, healthcheck.HEALTHCHECK_QNAME, 16)
+        self.assertFalse(healthcheck.answered_by_addon(query, 7))                   # an echo
 
 
 class TestDecryptPortScope(unittest.TestCase):
