@@ -98,6 +98,10 @@ decryption) — a compliance artifact with minimal PII surface.
     packets that still head for 127.0.0.11, so if Docker's rule ever ran
     first, DNS would break rather than leak. The listener is bound to
     127.0.0.1 so its UDP replies leave from the address conntrack un-NATs.
+    The filter accepts UDP to 127.0.0.1:5353 explicitly: netfilter fixes a
+    packet's output interface before nat runs, so a query REDIRECTed from
+    1.1.1.1:53 still has eth0 as its `-o` and misses the lo ACCEPT (found in
+    the first host smoke run, where such queries got EPERM).
     Caveats: the resolver the agent addressed is not recorded (every query is
     answered by the gateway; `dig @1.1.1.1` never reaches 1.1.1.1); a forwarded
     non-A/AAAA query goes upstream whole, so data could also hide outside the

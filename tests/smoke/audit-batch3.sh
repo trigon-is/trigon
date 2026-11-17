@@ -229,6 +229,9 @@ if [[ -s "$WORK/gw-rules.txt" ]]; then
   grep -q -- '-A TRIGON_DNS -p udp -j REDIRECT --to-ports 5353' <<<"$rules" && grep -q -- '-A TRIGON_DNS -p tcp -j REDIRECT --to-ports 5353' <<<"$rules" \
     && pass "TRIGON_DNS redirects udp and tcp to :5353" || fail "TRIGON_DNS REDIRECT rules missing (see $WORK/gw-rules.txt)"
   grep -q -- '--dport 53 -j ACCEPT' <<<"$rules" && fail "a :53 ACCEPT is still in the filter" || pass "no :53 ACCEPT in the filter"
+  grep -q -- '-A TRIGON_EGRESS -d 127.0.0.1/32 -p udp .*--dport 5353 -j ACCEPT' <<<"$rules" \
+    && pass "UDP redirected to the listener is accepted (needed for queries to outside resolvers)" \
+    || fail "no ACCEPT for udp to 127.0.0.1:5353 — queries to 1.1.1.1:53 would be refused"
   grep -q -- '-A TRIGON_EGRESS -d 127.0.0.11/32 .*trigon-blocked:dns.* -j REJECT' <<<"$rules" \
     && pass "agent packets to 127.0.0.11 are rejected (bypass backstop)" || fail "no trigon-blocked:dns REJECT"
   n="$(grep -c -- 'trigon-blocked:.*-j REJECT' <<<"$rules")"

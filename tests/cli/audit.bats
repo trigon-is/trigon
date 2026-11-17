@@ -310,6 +310,16 @@ run_entrypoint() {
   # after the uid-0 accept (mitmproxy's own lookups), before the lo accept
   [ "$(line 'TRIGON_EGRESS -m owner --uid-owner 0 -j ACCEPT')" -lt "$(line 'trigon-blocked:dns')" ]
   [ "$(line 'trigon-blocked:dns')" -lt "$(line 'TRIGON_EGRESS -o lo -j ACCEPT')" ]
+  # UDP redirected from an outside resolver still has eth0 as its output
+  # interface, so it needs its own ACCEPT by rewritten destination, before
+  # the UDP REJECT (host smoke run 2026-11-17: refused with EPERM without it)
+  grep -qx 'iptables -A TRIGON_EGRESS -d 127.0.0.1 -p udp --dport 5353 -j ACCEPT' "$GW_LOG"
+  [ "$(line 'trigon-blocked:dns')" -lt "$(line '127.0.0.1 -p udp --dport 5353 -j ACCEPT')" ]
+  [ "$(line '127.0.0.1 -p udp --dport 5353 -j ACCEPT')" -lt "$(line 'trigon-blocked:udp')" ]
+  # and it follows DNS_PORT
+  gw_fakes
+  DNS_PORT=5454 IPV6_OFF=1 run_entrypoint
+  grep -qx 'iptables -A TRIGON_EGRESS -d 127.0.0.1 -p udp --dport 5454 -j ACCEPT' "$GW_LOG"
 }
 
 @test "mitmdump runs a DNS listener on the redirect port, bound to loopback" {

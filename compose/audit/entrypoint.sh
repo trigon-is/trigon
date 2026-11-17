@@ -74,6 +74,11 @@ iptables -A TRIGON_EGRESS -m owner --uid-owner "${MITM_UID}" -j ACCEPT
 # the lo ACCEPT below unlogged. DNS then breaks instead of leaking (NFR-5).
 iptables -A TRIGON_EGRESS -d 127.0.0.11 -m comment --comment trigon-blocked:dns -j REJECT --reject-with icmp-port-unreachable
 iptables -A TRIGON_EGRESS -o lo -j ACCEPT
+# The output interface is fixed before nat runs, so a query REDIRECTed from
+# 1.1.1.1:53 still counts as leaving via eth0 and misses the lo ACCEPT. Accept
+# what now heads for the DNS listener by its rewritten destination (it lands
+# there and is logged). TCP needs no such rule: it is all accepted below.
+iptables -A TRIGON_EGRESS -d 127.0.0.1 -p udp --dport "${DNS_PORT}" -j ACCEPT
 # New outbound TCP was redirected above; what still matches here is the
 # agent's side of connections made to it.
 iptables -A TRIGON_EGRESS -p tcp -j ACCEPT
