@@ -505,3 +505,14 @@ What's next. can we finish batch3 ? Is there an elegant solution to the failures
 **Context**: CONSTRUCTION — Batch 3 fix committed; awaiting the smoke re-run.
 
 ---
+
+## Construction — Batch 3 smoke re-run: 40/40 PASS (live-verified)
+**Timestamp**: 2026-11-17
+**User Input**: "I ran the batch3 script again, here are the results: [pasted `tests/smoke/audit-batch3.sh` run: docker 29.2.1; preflight PASS; session exited 0; 1b PASS healthy, :53 jumps first and before DOCKER_OUTPUT, TRIGON_DNS → :5353, no :53 ACCEPT, UDP to the listener accepted, 127.0.0.11 backstop, 4 IPv4 REJECTs, dns@127.0.0.1:5353; 2 PASS probe ran (uid 1000), github.com resolves, https://example.com 200, A example.com via 1.1.1.1 NOERROR 2 answers; 2b PASS UDP/TCP to 127.0.0.11 and to 1.1.1.1 and forwarded TXT answered; 3 PASS all six tagged names logged, A example.com with answers, provider lookups logged, no healthcheck queries, 18 dns records, blocked record last, counters read, blocked dns=0, summary DNS queries 18 (11 unique names) and names listed; 3b PASS verified — 32 records; 4 PASS no --air-gap DNS leak; 5 PASS nothing left; Result: 40 passed, 0 failed, 0 skipped]
+
+I also ran batch 2, no fails there.
+What's next ? What is in batch 4 ?"
+**AI Response**: Batch 3 done and live-verified. Updated aidlc-state (Batch 3 result, resume point → Batch 4), session-start and this log. Summarized Batch 4 from the completion plan: live gates (`--audit-decrypt` with Claude Code's provider calls / Node CA trust, decrypt :80/:443 scoping, `--air-gap --audit` zero-egress, `--playwright-headless` through the gateway), pin `MITMPROXY_BASE` by digest, full checks, PR to `master`. Flagged one decision for Batch 4: what "zero-egress" means under `--air-gap --audit` now that unresolvable DNS queries are logged.
+**Context**: CONSTRUCTION — Batch 3 complete; next: Batch 4.
+
+---
