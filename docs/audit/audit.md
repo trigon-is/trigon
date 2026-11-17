@@ -435,3 +435,53 @@ So everything looks good right ?"
 **Context**: CONSTRUCTION — Batch 2 complete; next session starts Batch 3.
 
 ---
+
+## Construction — Batch 3 start: mitmproxy DNS facts checked
+**Timestamp**: 2026-11-17
+**User Input**: "We're starting Batch 3 of the M7 --audit feature in Trigon (/app, branch
+  feature/audit-inception): DNS logging. The thesis repo, if mounted, is for
+  reference only: don't edit it.
+
+  1. Read /app/CLAUDE.md, then the "RESUME POINT — start Batch 3" brief at the top of
+     /app/docs/audit/aidlc-state.md, and the Batch 3 section of its COMPLETION PLAN.
+     The plan is approved, so there's no new approval gate. Keep aidlc-state.md and
+     audit.md current as in earlier batches (audit.md: my input verbatim).
+  2. Before writing code, check the mitmproxy facts the brief marks "verify": how
+     11.1.3 runs a dns-mode listener next to transparent mode, which upstream
+     resolver it uses, and the dns_* hook names and flow fields. Use the mitmproxy
+     source/docs (pip download mitmproxy==11.1.3 into the scratchpad is fine). Tell
+     me briefly what you found and whether the planned design still holds. If it
+     doesn't, propose the change and wait for my answer.
+  3. Implement the brief: DNS listener, nat insert for agent udp+tcp :53 ahead of
+     Docker's rules, drop the udp/53 accept, a chained "dns" record + summary
+     (design §5.1), a healthcheck that covers the DNS listener (fail closed), and
+     the wording in --help, the README and design §1/§3.1/§8.
+  4. Checks without Docker: bash -n, sh -n on the entrypoint, shellcheck,
+     py_compile, unittest, bats via a cloned bats-core. Add bats cases for the new
+     rules and healthcheck, and test the stubbed paths against a fake docker as in
+     Batch 2. Say which checks you skipped.
+  5. Write tests/smoke/audit-batch3.sh, modelled on audit-batch2.sh, with the checks
+     listed in the brief, including the --air-gap DNS leak check. Update
+     audit-batch2.sh where Batch 3 changes what it expects.
+  6. Commit in small steps that explain the why. Don't push. At the end, give me the
+     exact host commands: a rebuild if needed, then the smoke scripts. Stop there;
+     I'll report the results back.
+
+  Don't claim anything works in a real container until I've run the smoke tests.
+  If the --air-gap check needs a change to --air-gap behaviour without --audit,
+  or anything in the brief turns out wrong or unclear, ask before deciding.
+
+  Step 2 stops for your answer only if the planned DNS design doesn't hold up against mitmproxy's
+  actual behaviour. Otherwise the session continues straight to the implementation."
+**AI Response**: Checked mitmproxy 11.1.3 (wheel) and mitmproxy_rs 0.11.5 (sdist) source. `mode` is a list option; `--mode transparent --mode dns@127.0.0.1:5353` runs both, a per-mode `@host:port` overrides `--listen-port`. `DnsMode` serves UDP+TCP. In dns mode the built-in `DnsResolver` addon answers A/AAAA itself via mitmproxy_rs (hickory, name servers from `read_system_conf()` = `/etc/resolv.conf`, i.e. 127.0.0.11 from uid 0, which stays exempt and hits Docker's DNAT); other qtypes are forwarded whole to `name_servers[0]:53`. Hooks `dns_request`/`dns_response`/`dns_error`; `flow.request.questions[].name/.type`, `response.response_code`, `answers[].ipv4_address/ipv6_address`, `client_conn.transport_protocol`. Built-in addons run before script addons. Verdict: design holds; refinements, not changes: bind the DNS listener to 127.0.0.1 (a wildcard UDP socket could reply from the eth0 address and break the REDIRECT's conntrack reversal); log one record per query at `dns_request` (a response-time record would miss unanswered forwarded queries and reused IDs); the resolver the agent addressed is not recoverable (dns mode answers everything itself); filter REJECT of agent packets to 127.0.0.11 as a fail-closed backstop if Docker's DNAT ever ran first; healthcheck = a TXT sentinel the addon answers itself (proves listener + addon, never leaves the gateway, not logged). Continued to implementation.
+**Context**: CONSTRUCTION — Batch 3 in progress.
+
+---
+
+## Construction — Batch 3 implemented (awaiting host smoke runs)
+**Timestamp**: 2026-11-17
+**User Input**: (no new input — continuation of the "Batch 3 start" prompt above, steps 3–6)
+**AI Response**: Implemented Batch 3 in four commits. `cd3b8f5`: `entrypoint.sh` adds nat chain `TRIGON_DNS` (uid 0 RETURN; udp and tcp REDIRECT :5353), jumped to by `-I OUTPUT 1` for udp/tcp dport 53 (any destination, ahead of Docker's DOCKER_OUTPUT); filter drops the udp/53 ACCEPT and adds `-d 127.0.0.11 … trigon-blocked:dns REJECT` between the uid-0 and lo ACCEPTs; mitmdump runs `--mode transparent --mode dns@127.0.0.1:5353`. The addon writes one chained `type:"dns"` record per query at `dns_request` and answers the healthcheck sentinel (TXT `trigon-healthcheck.invalid`) itself without logging it. New bind-mounted `compose/audit/healthcheck.py` (TCP listener + sentinel answered by the addon) replaces the TCP-only healthcheck. `0cdad02`: `audit_summary.py` counts DNS apart, lists every unique name (terminal-escaped), and claims zero-egress only with no connections and no DNS queries. `c30c1d3`: `--help`, README, design §1/§3.1/§3.3/C2/C3/§5.1/§5.2/§7/§8/§9 (incl. caveats: addressed resolver not recorded, forwarded queries go upstream whole, DoH/DoT by destination, in-flight lookup at stop). `4f3635c`: `tests/smoke/audit-batch3.sh` (rules order, health, per-run tagged queries via libc / UDP+TCP to 127.0.0.11 and 1.1.1.1 / forwarded TXT all logged, blocked dns=0, summary, chain, `--air-gap` internal-network forwarding check that only reports) and `audit-batch2.sh` expectations (5 tagged REJECTs, DNS wording). Checks: 73/73 bats (8 new: rule order, filter, listener, fragment healthcheck, healthcheck vs fake listeners, dns record through finalize), 64 python tests, shellcheck (old SC2004 only), `sh -n`/`bash -n`, py_compile; every commit passes alone. Extra: ran the addon + healthcheck under a real mitmdump 11.1.3 in a scratchpad venv (no iptables): healthy with the addon, unhealthy without it or with nothing listening; A/AAAA/TXT/NXDOMAIN over UDP/TCP logged, TXT forwarded to 127.0.0.11:53. Smoke script run against a fake docker: 39/39 good; Batch 2-style gateway, unhealthy gateway, leaking internal network all reported. Not verified in a real container. No rebuild expected. `--air-gap` without `--audit` untouched.
+**Context**: CONSTRUCTION — Batch 3 implemented; awaiting the user's host smoke runs.
+
+---

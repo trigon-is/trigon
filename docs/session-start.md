@@ -35,13 +35,27 @@ var injection in the launch script.
 
 ## Current state (as of 2026-11-17)
 
-### Recent changes (2026-11-17) — M7 `--audit` Batch 2 done, live-verified
+### Recent changes (2026-11-17) — M7 `--audit` Batch 3 implemented, not yet live-verified
 
-- **▶ Next session: start Batch 3** (DNS logging). Read the "RESUME POINT — start
-  Batch 3" brief at the top of `docs/audit/aidlc-state.md` first. Batch 2
-  passed the host smoke test `tests/smoke/audit-batch2.sh` 30/30 on 2026-11-17.
-  The udp/53 question is folded into Batch 3: all DNS gets redirected, so the
-  "any resolver" allow goes away.
+- **▶ Next session: Batch 3 host smoke results.** Read the RESUME POINT at the
+  top of `docs/audit/aidlc-state.md`. The user runs
+  `tests/smoke/audit-batch3.sh` (and `audit-batch2.sh` as a regression) on
+  the host; no image rebuild expected.
+- Batch 3: agent udp/tcp :53 to any address is REDIRECTed (nat insert ahead
+  of Docker's `DOCKER_OUTPUT`) to a mitmproxy dns-mode listener on
+  127.0.0.1:5353, which resolves via Docker's resolver itself; one chained
+  `type: "dns"` record per query; the udp/53 ACCEPT is gone and agent packets
+  to 127.0.0.11 are rejected (`blocked: dns`); the healthcheck
+  (`compose/audit/healthcheck.py`) needs the addon to answer a sentinel TXT
+  query, so DNS is never unaudited (fail closed); the summary counts DNS
+  apart and lists every query name. The smoke script also checks whether
+  `--air-gap` leaks DNS (internal-network forwarding): report only, ask
+  before changing plain `--air-gap`.
+
+### Earlier (2026-11-17) — M7 `--audit` Batch 2 done, live-verified
+
+- Batch 2 passed the host smoke test `tests/smoke/audit-batch2.sh` 30/30 on
+  2026-11-17.
 - Batch 2: every agent TCP connection is redirected to mitmproxy whatever the
   port; UDP (incl. QUIC), ICMP and other protocols are REJECTed for the agent
   (udp/53 still allowed); IPv6 off via compose sysctls on `audit-gw` +
