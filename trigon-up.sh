@@ -119,8 +119,9 @@ Audit (network egress log):
                         (mitmproxy sidecar) that the agent cannot bypass, even
                         if hostile. Every outbound TCP connection, on any port,
                         is logged by destination; UDP (incl. QUIC), ICMP, IPv6
-                        and other protocols are refused and counted. DNS lookups
-                        are allowed and not logged yet. Log:
+                        and other protocols are refused and counted. Every DNS
+                        query, to any resolver, is answered by the gateway and
+                        logged by name. Log:
                         ${XDG_STATE_HOME:-~/.local/state}/trigon/audit/<project>/
                         (root overridable via TRIGON_AUDIT_DIR) — outside every
                         agent mount. Records are hash-chained; the chain head is

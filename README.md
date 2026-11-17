@@ -95,7 +95,7 @@ Run `./trigon-up.sh --help` for the full flag reference.
 | `--mcp NAME=URL` | — | Attach an external HTTP MCP server (repeatable). Merged into the project `.mcp.json` and restored on exit; a host-gateway route makes a server on the host reachable at `host.docker.internal`. Coexists with `--playwright`/`--playwright-headless`. See [docs/mcp.md](docs/mcp.md). |
 | `--mcp-key VALUE` | — | Bearer token for `--mcp` servers, sent as `Authorization: Bearer VALUE`. Passed via env so the secret is never written into `.mcp.json`. |
 | `--air-gap` | off | Block all outbound internet from the agent container. Requires a local provider (e.g. `--provider ollama:MODEL`); the LiteLLM sidecar retains host access for model calls. Incompatible with `--mcp` (host access is blocked). |
-| `--audit` | off | Send agent egress through an enforced audit gateway the agent can't bypass: every outbound TCP connection is logged by destination to `~/.local/state/trigon/audit/<project>/` (hash-chained, outside the project); UDP (incl. QUIC), ICMP and IPv6 are refused. DNS lookups are not logged yet. Destination-only depth by default. Opt-in; incompatible with `--playwright` and `--root`, and refused when run as root. See [Network audit log](#network-audit-log) |
+| `--audit` | off | Send agent egress through an enforced audit gateway the agent can't bypass: every outbound TCP connection is logged by destination and every DNS query by name to `~/.local/state/trigon/audit/<project>/` (hash-chained, outside the project); UDP (incl. QUIC), ICMP and IPv6 are refused. Destination-only depth by default. Opt-in; incompatible with `--playwright` and `--root`, and refused when run as root. See [Network audit log](#network-audit-log) |
 | `--audit-decrypt` | off | Additionally MITM-decrypt flows whose TLS client trusts the injected session CA (honest flows) for method/path/status. Not an anti-exfil control. Requires `--audit` |
 | `--audit-decrypt-fail-closed` | off | On decrypt refusal (cert pinning), drop the flow instead of passing it through opaque (default). Requires `--audit-decrypt` |
 | `--audit-allow-degraded` | off | Fail-open: launch even if the audit gateway is unhealthy (default is fail-closed). Requires `--audit` |
@@ -232,8 +232,12 @@ Two independent guarantees:
     are refused, and the refused packets are counted in the log. REJECT rather
     than DROP, so clients fall back to TCP at once (Chromium's QUIC does);
     UDP tools such as VPNs, NTP clients, mosh or `nmap -sU` stop working;
-  - **DNS** lookups are still allowed and **not yet logged**, which leaves
-    DNS as an unlogged channel for now.
+  - every **DNS** query (UDP or TCP port 53, to any resolver, including
+    Docker's built-in one) is answered by the gateway and logged by name, type
+    and answer. Query names can carry data, so the summary lists every one. A
+    query aimed at an outside resolver (`dig @1.1.1.1`) is answered by the
+    gateway too and never reaches that resolver. DNS-over-HTTPS/TLS is ordinary
+    TCP: logged by destination (e.g. `dns.google:443`), names not visible.
 
   `NET_ADMIN` is scoped to the sidecar only; the agent keeps `cap_drop: ALL`.
 - **Depth (opt-in, cooperative).** `--audit-decrypt` MITM-decrypts flows whose TLS
@@ -247,7 +251,7 @@ Output lands **outside the project**, in
 `${XDG_STATE_HOME:-~/.local/state}/trigon/audit/<project>/` (set `TRIGON_AUDIT_DIR`
 to move the root). It holds a JSON Lines log plus a human-readable summary
 (hash-chain status, unique destinations, byte totals, decrypted-vs-metadata
-counts, packets refused by protocol). During the session the sidecar writes the log where the agent cannot
+counts, DNS query names, packets refused by protocol). During the session the sidecar writes the log where the agent cannot
 reach it. Afterwards it sits in a directory on the mount deny-list (directory
 0700, files 0444), so no later session's agent can mount it either.
 
