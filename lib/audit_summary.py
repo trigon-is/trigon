@@ -8,10 +8,11 @@ Usage:
 Reads the JSONL audit log written by the audit gateway (schema v2, see
 docs/audit-design.md §5) and emits a session summary: hash-chain status and
 head, unique destinations by request count, total bytes, first/last
-timestamps, decrypted-vs-metadata counts, and what the gateway refused (the
-"blocked" record: REJECT counters for UDP, ICMP, IPv6 and other protocols). An
-empty log yields an explicit
-zero-egress statement (FR-9). With OUTFILE, the summary goes to that file and a
+timestamps, decrypted-vs-metadata counts, DNS queries (counted apart from
+connections, with every unique query name), and what the gateway refused (the
+"blocked" record: REJECT counters for UDP, ICMP, IPv6, DNS that bypassed the
+gateway, and other protocols). A log with neither connections nor DNS queries
+yields an explicit zero-egress statement (FR-9). With OUTFILE, the summary goes to that file and a
 one-line chain status goes to stdout (trigon-up.sh prints it); the exit status
 is 1 if the chain does not verify.
 
@@ -31,6 +32,7 @@ unit under test in tests/test_audit_summary.py.
 import hashlib
 import json
 import sys
+import unicodedata
 
 SCHEMA_VERSION = 2
 # `prev` of the first record. Must match compose/audit/audit_addon.py.
@@ -109,12 +111,30 @@ def _to_int(value):
         return 0
 
 
+def printable(text):
+    """Text safe to print in a terminal: control/format characters escaped.
+
+    Query names are chosen by the agent and can hold anything mitmproxy could
+    decode, including escape sequences aimed at whoever reads the summary.
+    """
+    out = []
+    for ch in str(text):
+        if unicodedata.category(ch)[0] in "CZ" and ch != " ":
+            out.append("\\x%02x" % ord(ch) if ord(ch) < 0x100 else "\\u%04x" % ord(ch))
+        elif ch == "\\":
+            out.append("\\\\")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def summarize(records):
     """Aggregate records into a summary dict.
 
-    Connection records count as requests. A `type: "blocked"` record holds the
-    gateway's cumulative REJECT counters; the last one wins (an addon reload
-    can write an earlier snapshot).
+    Connection records count as requests. `type: "dns"` records count as DNS
+    queries, apart from connections, by query name (every question of a
+    query). A `type: "blocked"` record holds the gateway's cumulative REJECT
+    counters; the last one wins (an addon reload can write an earlier snapshot).
     """
     dests = {}            # host -> {"count", "bytes_out", "bytes_in", "ports"}
     total_out = total_in = 0
@@ -122,10 +142,29 @@ def summarize(records):
     timestamps = []
     blocked = None
     connections = 0
+    dns_queries = 0
+    dns_names = {}        # qname -> {"count", "qtypes"}
 
     for rec in records:
         if rec.get("type") == "blocked":
             blocked = rec
+            continue
+        ts = rec.get("ts")
+        if rec.get("type") == "dns":
+            dns_queries += 1
+            questions = rec.get("questions")
+            if not isinstance(questions, list) or not questions:
+                questions = [rec]
+            for q in questions:
+                if not isinstance(q, dict):
+                    continue
+                entry = dns_names.setdefault(str(q.get("qname") or "(none)"),
+                                             {"count": 0, "qtypes": set()})
+                entry["count"] += 1
+                if q.get("qtype"):
+                    entry["qtypes"].add(str(q["qtype"]))
+            if isinstance(ts, str) and ts:
+                timestamps.append(ts)
             continue
         connections += 1
         host = rec.get("dst_host") or rec.get("dst_ip") or "(unknown)"
@@ -146,7 +185,6 @@ def summarize(records):
             decrypted += 1
         else:
             metadata += 1
-        ts = rec.get("ts")
         if isinstance(ts, str) and ts:
             timestamps.append(ts)
 
@@ -159,6 +197,8 @@ def summarize(records):
         "total_bytes_in": total_in,
         "decrypted": decrypted,
         "metadata": metadata,
+        "dns_queries": dns_queries,
+        "dns_names": dns_names,
         "first_ts": timestamps[0] if timestamps else None,
         "last_ts": timestamps[-1] if timestamps else None,
         "blocked": _blocked_counts(blocked),
@@ -196,13 +236,16 @@ def format_summary(summary, chain=None):
         lines.append("Hash chain:          %s" % _chain_status(chain))
 
     blocked = _blocked_line(summary)
-    if summary["total_requests"] == 0:
-        lines.append("0 outbound requests — zero-egress verified.")
+    dns_queries = summary.get("dns_queries", 0)
+    if summary["total_requests"] == 0 and dns_queries == 0:
+        lines.append("0 outbound requests, 0 DNS queries — zero-egress verified.")
         if blocked:
             lines.append(blocked)
         return "\n".join(lines) + "\n"
 
     lines.append("Total requests:      %d" % summary["total_requests"])
+    lines.append("DNS queries:         %d (%d unique names)"
+                 % (dns_queries, len(summary.get("dns_names", {}))))
     lines.append("Unique destinations: %d" % summary["unique_destinations"])
     lines.append("Bytes out / in:      %d / %d"
                  % (summary["total_bytes_out"], summary["total_bytes_in"]))
@@ -223,8 +266,18 @@ def format_summary(summary, chain=None):
         ports = ",".join(str(p) for p in sorted(d["ports"])) or "-"
         lines.append(
             "  %-40s %5d req  %10d/%-10d B  ports %s"
-            % (host, d["count"], d["bytes_out"], d["bytes_in"], ports)
+            % (printable(host), d["count"], d["bytes_out"], d["bytes_in"], ports)
         )
+    if not ranked:
+        lines.append("  (none)")
+
+    if summary.get("dns_names"):
+        lines.append("")
+        lines.append("DNS query names (by count; names can carry data, so all are listed):")
+        for name, d in sorted(summary["dns_names"].items(),
+                              key=lambda kv: (-kv[1]["count"], kv[0])):
+            lines.append("  %-60s %5d  %s"
+                         % (printable(name), d["count"], ",".join(sorted(d["qtypes"])) or "-"))
     return "\n".join(lines) + "\n"
 
 

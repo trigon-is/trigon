@@ -136,6 +136,11 @@ with open(sys.argv[2], "w") as fh:
                              "bytes_out": 1, "bytes_in": 2}, prev)
         fh.write(line + "\n")
         prev = a.line_hash(line)
+    if os.environ.get("STUB_DNS"):       # a dns record, as dns_request writes it
+        line = a.chain_line({"type": "dns", "transport": "udp", "qname": "c2VjcmV0.evil.example",
+                             "qtype": "A", "rcode": "NXDOMAIN", "answers": [], "bytes_out": 41}, prev)
+        fh.write(line + "\n")
+        prev = a.line_hash(line)
     if os.environ.get("STUB_BLOCKED"):   # what done() appends at shutdown
         fh.write(a.chain_line({"type": "blocked", "blocked": {
             "udp": {"packets": 12, "bytes": 840}, "icmp": {"packets": 3, "bytes": 252}}}, prev) + "\n")
@@ -486,3 +491,13 @@ run_healthcheck() {
   grep -q "Blocked (packets):   icmp 3, udp 12" "$sum"
 }
 
+@test "a dns record is chained, counted apart from connections and named in the summary" {
+  stub_docker
+  STUB_DNS=1 STUB_BLOCKED=1 PATH="$BATS_TEST_TMPDIR/bin:$PATH" run "$TRIGON" "$PROJ" --audit
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"Audit: hash chain verified — 4 records"* ]]
+  sum="$(echo "$XDG_STATE_HOME"/trigon/audit/proj-*/summary-trigon-claude-code-*.txt)"
+  grep -q "Total requests:      2" "$sum"      # dns and blocked records are not requests
+  grep -q "DNS queries:         1 (1 unique names)" "$sum"
+  grep -q "c2VjcmV0.evil.example" "$sum"
+}

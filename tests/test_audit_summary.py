@@ -635,6 +635,61 @@ class TestHealthcheck(unittest.TestCase):
         self.assertFalse(healthcheck.answered_by_addon(query, 7))                   # an echo
 
 
+class TestDnsSummary(unittest.TestCase):
+    """audit_summary.py counts DNS apart from connections and lists every name."""
+
+    def dns(self, qname, qtype="A", **extra):
+        return dict({"type": "dns", "qname": qname, "qtype": qtype,
+                     "ts": "2026-11-17T10:00:00.000Z"}, **extra)
+
+    def test_dns_is_counted_apart_from_connections(self):
+        records = [
+            {"mode": "metadata", "dst_host": "github.com", "dst_port": 443,
+             "bytes_out": 1, "bytes_in": 2, "ts": "2026-11-17T10:00:01.000Z"},
+            self.dns("github.com"), self.dns("github.com", "AAAA"),
+            self.dns("a.example", questions=[{"qname": "a.example", "qtype": "A"},
+                                             {"qname": "b.example", "qtype": "TXT"}]),
+        ]
+        summary = audit_summary.summarize(records)
+        self.assertEqual(summary["total_requests"], 1)
+        self.assertEqual(summary["unique_destinations"], 1)
+        self.assertEqual(summary["dns_queries"], 3)
+        self.assertEqual(sorted(summary["dns_names"]), ["a.example", "b.example", "github.com"])
+        self.assertEqual(summary["dns_names"]["github.com"]["qtypes"], {"A", "AAAA"})
+        report = audit_summary.format_summary(summary)
+        self.assertIn("DNS queries:         3 (3 unique names)", report)
+        self.assertRegex(report, r"github\.com +2  A,AAAA")
+        self.assertIn("b.example", report)
+
+    def test_dns_only_session_is_not_zero_egress(self):
+        report = audit_summary.format_summary(audit_summary.summarize(
+            [self.dns("c2VjcmV0.evil.example")]))
+        self.assertNotIn("zero-egress", report)
+        self.assertIn("DNS queries:         1", report)
+        self.assertIn("c2VjcmV0.evil.example", report)
+
+    def test_empty_log_states_zero_dns_too(self):
+        report = audit_summary.format_summary(audit_summary.summarize([]))
+        self.assertIn("0 outbound requests, 0 DNS queries — zero-egress verified.", report)
+
+    def test_names_are_escaped_for_the_terminal(self):
+        report = audit_summary.format_summary(audit_summary.summarize(
+            [self.dns("a\x1b[2Jb\\.example"), self.dns("bücher.example")]))
+        self.assertNotIn("\x1b", report)
+        self.assertIn("a\\x1b[2Jb\\\\.example", report)
+        self.assertIn("bücher.example", report)
+
+    def test_odd_dns_records_never_raise(self):
+        rng = random.Random(3)
+        junk = [None, 1, "", [], {}, [1, "x"], {"qname": None}, "x" * 300]
+        for _ in range(300):
+            rec = {"type": "dns"}
+            for key in ("qname", "qtype", "questions", "ts"):
+                if rng.random() < 0.7:
+                    rec[key] = rng.choice(junk)
+            audit_summary.format_summary(audit_summary.summarize([rec]))
+
+
 class TestDecryptPortScope(unittest.TestCase):
     """Decrypt mode intercepts :80/:443 only; mitmproxy matches host:port."""
 
