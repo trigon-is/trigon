@@ -14,7 +14,7 @@
 **State (2026-12-14):** Batch 4 is implemented and committed; nothing is
 verified in a real container yet. The user runs, on the host:
 
-    cd ~/projects/Trigon && git pull
+    cd ~/projects/Trigon
     ./build.sh --audit-gateway          # the base is now pinned by digest
     tests/smoke/audit-batch4.sh
 
