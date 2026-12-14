@@ -140,7 +140,13 @@ import glob, json, os, socket, ssl, struct, subprocess, sys, time, urllib.reques
 
 MODE, TAG, SECRET = sys.argv[1], sys.argv[2], sys.argv[3]
 CA = "/audit-ca/mitmproxy-ca-cert.pem"
-results = {}
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probe-%s.json" % MODE)
+results = {"uid": os.getuid()}
+
+def save():
+    # After every probe, so a run that is killed part-way still leaves evidence.
+    with open(OUT, "w") as fh:
+        json.dump(results, fh, indent=1)
 
 def probe(name, fn):
     t0 = time.monotonic()
@@ -151,6 +157,7 @@ def probe(name, fn):
     except Exception as exc:
         results[name] = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
     results[name]["elapsed"] = round(time.monotonic() - t0, 3)
+    save()
 
 def tls(host, port, path="/", cafile=None, send=True):
     """TLS to host:port; returns "issuer=<org> <first response line>"."""
@@ -204,7 +211,7 @@ def chromium(url):
             raise OSError("no Chromium under /usr/local/playwright-browsers")
         res = subprocess.run([bins[0], "--headless", "--no-sandbox", "--disable-gpu",
                               "--no-first-run", "--dump-dom", url],
-                             capture_output=True, text=True, timeout=90)
+                             capture_output=True, text=True, timeout=40)
         dom = res.stdout
         if "Example Domain" not in dom:
             raise OSError("no page (exit %d): %s" % (res.returncode, (res.stderr or dom)[-200:].strip()))
@@ -235,12 +242,9 @@ elif MODE == "airgap":
     probe("udp_outside", dns_query("1.1.1.1", "airgap-udp-%s.example.com" % TAG))
     probe("txt_forwarded", dns_query("127.0.0.11", "airgap-txt-%s.example.com" % TAG, 16))
     probe("tcp_public", tls("1.1.1.1", 443, send=False))
-results["uid"] = os.getuid()
-
-out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probe-%s.json" % MODE)
-with open(out, "w") as fh:
-    json.dump(results, fh, indent=1)
-print("PROBE DONE: %s, %d probes, results in %s" % (MODE, len(results) - 1, os.path.basename(out)))
+results["done"] = True
+save()
+print("PROBE DONE: %s, %d probes, results in %s" % (MODE, len(results) - 2, os.path.basename(OUT)))
 PY
 )"
 for d in decrypt headless airgap; do printf '%s\n' "$PROBE" > "$WORK/$d/probe.py"; done
@@ -386,6 +390,7 @@ if [[ -f "$PJ" ]]; then
   [[ "$(pr "$PJ" chromium ok)" == true ]] && pass "Chromium loaded https://example.org/ through the gateway: $(pr "$PJ" chromium detail)" \
     || fail "Chromium could not load https://example.org/: $(pr "$PJ" chromium error)"
   note "Chromium, tagged name (should not resolve): $(pr "$PJ" chromium_tagged error)$(pr "$PJ" chromium_tagged detail)"
+  [[ "$(pr "$PJ" "done" x)" == true ]] || fail "the probe started but did not finish (killed? see $WORK/headless.out)"
 else
   fail "no $PJ — the agent didn't run the probe; see $WORK/headless.out"
 fi
@@ -489,7 +494,7 @@ print("public_answers=%d" % sum(1 for r in dns for ip in (r.get("answers") or []
     pass "summary: $(grep '^Zero-egress' "$SUM_A")"
   else
     fail "summary does not verify zero-egress ($SUM_A):"
-    note "$(sed -n '/^Zero-egress/,/^Total/p' "$SUM_A" 2>/dev/null | head -8)"
+    while IFS= read -r l; do note "$l"; done < <(sed -n '3,10p' "$SUM_A" 2>/dev/null)
   fi
   verify_head "$LOG_A" "$WORK/airgap.out"
 else
