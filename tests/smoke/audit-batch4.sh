@@ -329,6 +329,9 @@ if [[ -n "$LOG_D" ]]; then
   F="$(facts "$LOG_D" '
 anth = [r for r in conns if "anthropic.com" in (r.get("dst_host") or "")]
 print("anth_dec=%d" % sum(1 for r in anth if r.get("mode") == "decrypted"))
+msgs = [r for r in anth if r.get("method") == "POST" and (r.get("path") or "").startswith("/v1/messages")]
+print("msgs_ok=%d" % sum(1 for r in msgs if 200 <= (r.get("status") or 0) < 300))
+print("msgs_bad=%s" % ",".join(sorted({str(r.get("status") or r.get("error") or "?") for r in msgs if not 200 <= (r.get("status") or 0) < 300})))
 print("anth_ok=%s" % ",".join(sorted({"%s %s %s" % (r.get("method"), r.get("path"), r.get("status")) for r in anth if r.get("mode") == "decrypted" and 200 <= (r.get("status") or 0) < 300})[:3]))
 print("anth_refused=%d" % sum(1 for r in anth if "refused the MITM" in (r.get("error") or "")))
 print("p80=%d" % sum(1 for r in conns if r.get("mode") == "decrypted" and r.get("dst_port") == 80 and r.get("path") == "/decrypt-" + TAG))
@@ -345,7 +348,9 @@ print("d_other=%s" % ",".join(sorted({str(r.get("dst_port")) for r in conns if r
 ')"
   [[ "$(fact anth_dec "$F")" -ge 1 ]] && pass "Claude Code's provider calls are logged decrypted: $(fact anth_ok "$F")" \
     || fail "no decrypted *.anthropic.com record (the provider calls were not intercepted)"
-  [[ -n "$(fact anth_ok "$F")" ]] || fail "no decrypted *.anthropic.com record with a 2xx status"
+  # Telemetry and /api/hello also go to anthropic.com: only a model call proves it.
+  [[ "$(fact msgs_ok "$F")" -ge 1 ]] && pass "model calls (POST /v1/messages) succeeded through the MITM: $(fact msgs_ok "$F")" \
+    || fail "no 2xx POST /v1/messages through the MITM (other statuses: '$(fact msgs_bad "$F")')"
   [[ "$(fact anth_refused "$F")" -eq 0 ]] && pass "Claude Code never refused the MITM (Node trusts the CA)" \
     || fail "Claude Code refused the MITM $(fact anth_refused "$F") time(s) — NODE_EXTRA_CA_CERTS not honoured?"
   [[ "$(fact p80 "$F")" -ge 1 ]] && pass ":80 request decrypted, path logged without its query (/decrypt-$TAG)" || fail "no decrypted :80 record with path /decrypt-$TAG"

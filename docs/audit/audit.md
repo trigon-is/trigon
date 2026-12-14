@@ -555,3 +555,13 @@ What's next ? What is in batch 4 ?"
 **Context**: CONSTRUCTION — Batch 4 implemented; awaiting the user's host smoke run, then the PR draft.
 
 ---
+
+## Construction — Batch 4 host smoke run 1: 22/40 (sessions died before the probes)
+**Timestamp**: 2026-12-14
+**User Input**: "I ran the audit-batch4.sh, there was quite a bit of tests failing: [pasted `tests/smoke/audit-batch4.sh` run: docker 29.2.1; preflight PASS (gateway built on the pinned base, Playwright browsers, litellm image, smoke login); A FAIL session exited 1, no probe-decrypt.json; PASS depth decrypt (pass-through-SNI); B PASS log, PASS "provider calls logged decrypted: GET /mcp-registry/v0/servers 200, HEAD /api/hello 200, POST /api/event_logging/v2/batch 200", PASS never refused, FAIL no :80/:443 tagged paths, FAIL no example.net refusal / pass-through, FAIL no :22 record, PASS no secret/credentials, PASS nothing else decrypted, PASS chain 17 records; C FAIL session exited 1, no probe-headless.json, FAIL no example.org / tagged DNS / iana.org, PASS provider calls logged, chain 10 records; D FAIL smoke-airgap never came up, no probe, FAIL internal/failed/tagged checks, FAIL summary does not verify zero-egress, chain 1 record; E PASS nothing left; Result: 22 passed, 18 failed, 0 skipped]
+
+Please advise."
+**AI Response**: All 18 FAILs follow from the sessions ending within seconds before any probe ran (log timestamps 23:01:29 / :38 / :58). The non-decrypt headless session fails the same way, so the cause is likely shared, not the MITM. In the decrypt log Claude Code's startup calls (hello, telemetry, mcp-registry) were decrypted 2xx but no 2xx `POST /v1/messages` appears — consistent with, e.g., the November smoke login no longer authenticating (a hypothesis, not verified). The air-gap log holds only the blocked record (agent never ran). Fixed a script weakness: the provider-call PASS accepted telemetry; it now requires a 2xx `POST /v1/messages` (fake docker 54/54). Wrote `tests/smoke/audit-batch4-diag.sh`: tails of the three outputs (escapes stripped), every record of each session's log, the image's Claude Code version, and one plain session without `--audit` with the smoke login (PASS = the --audit path is at fault, FAIL = Claude Code/login). Asked the user to run it and paste the output.
+**Context**: CONSTRUCTION — Batch 4 host smoke 22/40; diagnosing.
+
+---
