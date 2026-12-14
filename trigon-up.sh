@@ -133,12 +133,14 @@ Audit (network egress log):
   --audit-decrypt       Additionally MITM-decrypt flows whose TLS client trusts
                         the injected session CA (honest flows) to capture method/
                         path/status (redacted). Not an anti-exfil control — a
-                        pinned/hostile flow stays opaque but is still logged by
-                        destination. Requires --audit.
+                        client that refuses the CA (pinned/hostile) is logged by
+                        destination; that host:port is passed through opaque from
+                        then on, so a retry works. Requires --audit.
   --audit-decrypt-fail-closed
-                        On decrypt refusal (cert pinning), DROP the flow instead
-                        of passing it through opaque (default is pass-through-SNI,
-                        which keeps the agent working). Requires --audit-decrypt.
+                        On decrypt refusal (cert pinning), keep refusing that
+                        host (each attempt logged) instead of passing it through
+                        opaque (default is pass-through-SNI, which keeps the
+                        agent working). Requires --audit-decrypt.
   --audit-allow-degraded
                         Fail-open: launch even if the audit gateway is unhealthy
                         (default is fail-closed — no unaudited launch). Requires

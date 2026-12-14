@@ -97,7 +97,7 @@ Run `./trigon-up.sh --help` for the full flag reference.
 | `--air-gap` | off | Block all outbound internet from the agent container. Requires a local provider (e.g. `--provider ollama:MODEL`); the LiteLLM sidecar retains host access for model calls. Incompatible with `--mcp` (host access is blocked). |
 | `--audit` | off | Send agent egress through an enforced audit gateway the agent can't bypass: every outbound TCP connection is logged by destination and every DNS query by name to `~/.local/state/trigon/audit/<project>/` (hash-chained, outside the project); UDP (incl. QUIC), ICMP and IPv6 are refused. Destination-only depth by default. Opt-in; incompatible with `--playwright` and `--root`, and refused when run as root. See [Network audit log](#network-audit-log) |
 | `--audit-decrypt` | off | Additionally MITM-decrypt flows whose TLS client trusts the injected session CA (honest flows) for method/path/status. Not an anti-exfil control. Requires `--audit` |
-| `--audit-decrypt-fail-closed` | off | On decrypt refusal (cert pinning), drop the flow instead of passing it through opaque (default). Requires `--audit-decrypt` |
+| `--audit-decrypt-fail-closed` | off | On decrypt refusal (cert pinning), keep refusing that host instead of passing its later connections through opaque (default). Every refusal is logged either way. Requires `--audit-decrypt` |
 | `--audit-allow-degraded` | off | Fail-open: launch even if the audit gateway is unhealthy (default is fail-closed). Requires `--audit` |
 | `--allow-unsafe-mount` | off | Override the mount deny-list and mount a sensitive path (`/`, `$HOME`, `/etc`, `~/.ssh`, …) anyway. See [Security defaults](#security-defaults) |
 | `--allow-metadata` | off | Proceed with `--playwright` even when the cloud metadata service (`169.254.169.254`) is reachable from the host |
@@ -243,7 +243,10 @@ Two independent guarantees:
 - **Depth (opt-in, cooperative).** `--audit-decrypt` MITM-decrypts flows whose TLS
   client trusts the injected session CA — i.e. *honest* flows — for path/header/
   status detail (secrets and bodies are never written). A pinned or hostile flow
-  can't be decrypted, but is **still logged by destination**, so completeness holds.
+  can't be decrypted, but is **still logged by destination**, so completeness holds:
+  the refused handshake is logged, and that host:port is passed through opaque
+  from then on (the client's first connection fails; a retry works), unless
+  `--audit-decrypt-fail-closed` is set.
   `--audit-decrypt` is therefore **not** an anti-exfil control — only completeness
   (with `--air-gap`, or the future egress allow-list) is.
 

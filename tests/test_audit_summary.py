@@ -21,6 +21,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -786,6 +787,101 @@ class TestDecryptPortScope(unittest.TestCase):
             self.assertTrue(rex.search(hostport), hostport)
         for hostport in ("api.anthropic.com:443", "example.com:80", "1.2.3.4:443"):
             self.assertFalse(rex.search(hostport), hostport)
+
+
+class FakeOptions:
+    """Stands in for mitmproxy's ctx.options; records every update."""
+
+    def __init__(self):
+        self.updates = []
+
+    def update(self, **kw):
+        self.updates.append(kw)
+
+
+class TestDecryptRefusal(unittest.TestCase):
+    """D2: a client that refuses the MITM is logged; then the policy applies.
+
+    Checked against a real mitmdump 11.1.3 too (Batch 4, see audit.md): without
+    the hook the refused connection left no record at all.
+    """
+
+    def setUp(self):
+        self.options = FakeOptions()
+        self.real_ctx = audit_addon.ctx
+        audit_addon.ctx = NS(options=self.options, log=NS(info=lambda msg: None))
+
+    def tearDown(self):
+        audit_addon.ctx = self.real_ctx
+
+    def logger(self, fail_closed=False):
+        env = {"AUDIT_DECRYPT": "1", "AUDIT_DECRYPT_FAIL_CLOSED": "1" if fail_closed else "0"}
+        with unittest.mock.patch.dict(os.environ, env):
+            logger = audit_addon.AuditLogger()
+        logger._fh = io.StringIO()
+        return logger
+
+    @staticmethod
+    def refused(sni="pinned.example", address=("pinned.example", 443), peer=("93.184.216.34", 443)):
+        server = NS(id="s1", address=address, peername=peer)
+        return NS(context=NS(server=server, client=NS(sni=sni)),
+                  conn=NS(error="The client does not trust the proxy's certificate"))
+
+    def records(self, logger):
+        return [json.loads(line) for line in logger._fh.getvalue().splitlines()]
+
+    def test_refusal_is_logged_and_the_host_passes_through_after(self):
+        logger = self.logger()
+        logger._pending["s1"] = object()
+        logger.tls_failed_client(self.refused())
+        (rec,) = self.records(logger)
+        self.assertEqual((rec["dst_host"], rec["dst_ip"], rec["dst_port"]),
+                         ("pinned.example", "93.184.216.34", 443))
+        self.assertEqual(rec["policy"], "pass-through")
+        self.assertIn("client refused the MITM: The client does not trust", rec["error"])
+        self.assertNotIn("s1", logger._pending)          # not logged twice as an attempt
+        hosts = self.options.updates[-1]["ignore_hosts"]
+        self.assertEqual(hosts[0], audit_addon.NOT_HTTP_PORTS)
+        rex = [re.compile(h, re.IGNORECASE) for h in hosts]
+        for hostport in ("pinned.example:443", "PINNED.example:443"):
+            self.assertTrue(any(r.search(hostport) for r in rex), hostport)
+        for hostport in ("other.example:443", "xpinned.example:443", "pinned.example:80",
+                         "pinned.example.evil:443"):
+            self.assertFalse(any(r.search(hostport) for r in rex), hostport)
+
+    def test_a_second_refusal_does_not_update_the_options_again(self):
+        logger = self.logger()
+        logger.tls_failed_client(self.refused())
+        logger.tls_failed_client(self.refused())
+        self.assertEqual(len(self.records(logger)), 2)
+        self.assertEqual(len(self.options.updates), 1)
+
+    def test_without_sni_the_address_is_used(self):
+        logger = self.logger()
+        logger.tls_failed_client(self.refused(sni=None, address=("10.1.2.3", 443), peer=None))
+        (rec,) = self.records(logger)
+        self.assertEqual((rec["dst_host"], rec["dst_ip"]), ("10.1.2.3", ""))
+        self.assertIn(audit_addon.passthrough_pattern("10.1.2.3", 443),
+                      self.options.updates[-1]["ignore_hosts"])
+
+    def test_fail_closed_logs_but_never_passes_through(self):
+        logger = self.logger(fail_closed=True)
+        logger.tls_failed_client(self.refused())
+        (rec,) = self.records(logger)
+        self.assertEqual(rec["policy"], "fail-closed")
+        self.assertEqual(self.options.updates, [])
+
+    def test_records_chain(self):
+        logger = self.logger()
+        logger.tls_failed_client(self.refused())
+        logger._emit({"mode": "metadata", "dst_host": "pinned.example", "dst_port": 443,
+                      "bytes_out": 5, "bytes_in": 9})
+        self.assertTrue(audit_summary.verify_chain(logger._fh.getvalue())["ok"])
+
+    def test_running_sets_the_scope_for_each_mode(self):
+        with unittest.mock.patch.dict(os.environ, {"AUDIT_DECRYPT": "0"}):
+            self.assertEqual(audit_addon.AuditLogger()._ignore_hosts(), [".*"])
+        self.assertEqual(self.logger()._ignore_hosts(), [audit_addon.NOT_HTTP_PORTS])
 
 
 if __name__ == "__main__":

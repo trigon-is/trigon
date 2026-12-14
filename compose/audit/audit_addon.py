@@ -13,9 +13,14 @@ Two depth modes, selected by $AUDIT_DECRYPT:
   - "1" (--audit-decrypt): :80/:443 flows whose client trusts the session CA
     are intercepted (other ports pass through as in destination-only mode);
     record `mode="decrypted"` adds method / redacted path / status.
-    Flows that refuse the MITM (cert pinning) fall to the decrypt-failure policy:
-      * pass-through-SNI (default): tunnel opaque, still logged by destination.
-      * fail-closed ($AUDIT_DECRYPT_FAIL_CLOSED="1"): the connection is killed.
+    A client that refuses the MITM (cert pinning, or no trust in the CA) fails
+    its TLS handshake; that attempt is logged with an `error` and a `policy`,
+    then the decrypt-failure policy (D2) applies to the destination:
+      * pass-through-SNI (default): later connections to that host:port are
+        tunnelled opaque and logged by destination, as in destination-only mode.
+        The refused connection itself is lost; a client that retries recovers.
+      * fail-closed ($AUDIT_DECRYPT_FAIL_CLOSED="1"): every such connection
+        keeps failing (and is logged).
 
 Every TCP connection reaches the addon, whatever its port; the gateway's
 filter rules REJECT the rest (UDP incl. QUIC, ICMP, IPv6, other protocols).
@@ -40,10 +45,8 @@ first). Editing, deleting or reordering a line breaks the chain; the hash of
 the last line (the head) is printed by trigon-up.sh at session end so tail
 truncation can be checked too. `lib/audit_summary.py` verifies the chain.
 
-NOTE: the pass-through-on-pinning path (decrypt mode) is best-effort and
-pending live-container verification (no Docker in dev sessions,
-consistent with the parked security-hardening controls). The record *schema*
-(v2) is the stable contract that `lib/audit_summary.py` and the tests depend on.
+The record *schema* (v2) is the stable contract that `lib/audit_summary.py`
+and the tests depend on.
 """
 from __future__ import annotations  # defer annotations so the module imports
 
@@ -71,6 +74,18 @@ MAX_HELLO_BYTES = 16384
 # passed through: mitmproxy matches ignore_hosts against "host:port", and a
 # server-speaks-first protocol would stall waiting for an HTTP/TLS client.
 NOT_HTTP_PORTS = r":(?!(?:80|443)$)\d+$"
+
+
+def passthrough_pattern(host: str, port: int) -> str:
+    """An ignore_hosts regex for exactly host:port.
+
+    mitmproxy matches ignore_hosts against the destination address and the
+    ClientHello's SNI, each as "host:port", so the pattern catches the next
+    connection to that host whichever of the two names it.
+    """
+    return "^%s:%d$" % (re.escape(host), port)
+
+
 # The filter rules entrypoint.sh tags with a `trigon-blocked:<name>` comment.
 BLOCKED_COMMENT = re.compile(r"/\* trigon-blocked:([a-z0-9]+) \*/")
 BLOCKED_LISTINGS = (
@@ -247,15 +262,21 @@ class AuditLogger:
         self._conns = {}
         # Upstream connects started but not yet established/failed, by server id.
         self._pending = {}
+        # Decrypt mode, pass-through-SNI: patterns for the host:ports whose
+        # client refused the MITM; their later connections tunnel opaque (D2).
+        self._passthrough = set()
+
+    def _ignore_hosts(self) -> list:
+        if not self.decrypt:
+            return [".*"]
+        return [NOT_HTTP_PORTS] + sorted(self._passthrough)
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     def running(self) -> None:
-        if not self.decrypt:
-            # Destination-only: tunnel everything opaque, but keep the flows
-            # observable (tcp_* hooks) so each connection is still logged.
-            ctx.options.update(ignore_hosts=[".*"], show_ignored_hosts=True)
-        else:
-            ctx.options.update(ignore_hosts=[NOT_HTTP_PORTS], show_ignored_hosts=True)
+        # Destination-only: tunnel everything opaque. Decrypt: only non-HTTP
+        # ports (and refused hosts, later). Either way show_ignored_hosts keeps
+        # the tunnelled flows observable (tcp_* hooks), so each is still logged.
+        ctx.options.update(ignore_hosts=self._ignore_hosts(), show_ignored_hosts=True)
         os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
         self._prev = tail_hash(self.log_path)
         # Line-buffered append so records survive an abrupt container stop.
@@ -423,6 +444,37 @@ class AuditLogger:
             "bytes_in": 0,
             "error": error,
         })
+
+    # ── decrypt refused by the client (decrypt mode only; D2, NFR-10) ────────
+    # A client that rejects the session CA aborts the TLS handshake. No flow
+    # exists, but mitmproxy has typically connected upstream already, so this
+    # is egress and is logged, with the policy that now applies to the host.
+    def tls_failed_client(self, data) -> None:
+        context = data.context
+        server = context.server
+        self._pending.pop(server.id, None)   # logged here, not as an attempt
+        addr = server.address or ("", 0)
+        host = context.client.sni or addr[0] or ""
+        peer = server.peername
+        policy = "fail-closed" if self.fail_closed else "pass-through"
+        self._emit({
+            "ts": _iso_now(),
+            "mode": "metadata",
+            "dst_host": host,
+            "dst_ip": peer[0] if peer else "",
+            "dst_port": addr[1],
+            "bytes_out": 0,
+            "bytes_in": 0,
+            "error": "client refused the MITM: %s" % (data.conn.error or "TLS handshake failed"),
+            "policy": policy,
+        })
+        if policy == "pass-through" and host and addr[1]:
+            pattern = passthrough_pattern(host, addr[1])
+            if pattern not in self._passthrough:
+                self._passthrough.add(pattern)
+                ctx.options.update(ignore_hosts=self._ignore_hosts())
+                ctx.log.info("trigon-audit: %s:%s refused the MITM; passing it through from now on"
+                             % (host, addr[1]))
 
 
 addons = [AuditLogger()]

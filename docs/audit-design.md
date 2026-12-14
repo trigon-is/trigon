@@ -208,6 +208,7 @@ embedded-`lib/*.py` pattern (`parse_provider.py`, `merge_mcp.py`).
   "bytes_out": 1234,               // agent→dst
   "bytes_in": 5678,                // dst→agent
   "error": "…",                    // only on a failed connection attempt (bytes 0)
+  "policy": "pass-through",        // only on a refused MITM (decrypt mode): or "fail-closed"
   // decrypted-only, redacted per NFR-1 (never present in metadata mode):
   "method": "POST",
   "path": "/v1/messages",          // query string tokens stripped (NFR-1)
@@ -217,6 +218,18 @@ embedded-`lib/*.py` pattern (`parse_provider.py`, `merge_mcp.py`).
 
 - `mode` marks each record's depth so a mixed log (some flows decrypted, some
   passed through) is self-describing.
+- **Decrypt refused (D2, Batch 4).** A client that rejects the session CA
+  aborts its TLS handshake with mitmproxy; no flow exists, but mitmproxy has
+  usually connected upstream already. The addon's `tls_failed_client` hook
+  logs it as a connection record with `error: "client refused the MITM: …"`
+  and `policy`. Under pass-through-SNI (default) it then adds
+  `^<host>:<port>$` to `ignore_hosts` (mitmproxy matches it against both the
+  SNI and the address), so that host's later connections tunnel opaque and are
+  logged like destination-only flows. The refused connection itself is lost:
+  the client sees one TLS failure and recovers on retry. Under
+  `--audit-decrypt-fail-closed` every attempt is refused and logged. Before
+  Batch 4 this was not implemented: a refused connection left no record, and
+  retries kept failing (checked against mitmdump 11.1.3).
 - **`blocked` record (Batch 2).** At shutdown the addon reads the gateway's
   REJECT counters (`iptables`/`ip6tables -L TRIGON_EGRESS`, the rules tagged
   `trigon-blocked:<name>`) and appends one more chained record, after the
