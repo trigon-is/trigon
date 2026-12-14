@@ -33,11 +33,24 @@ var injection in the launch script.
 
 ---
 
-## Current state (as of 2026-11-17)
+## Current state (as of 2026-12-14)
 
-### Recent changes (2026-11-17) — M7 `--audit` Batch 3 done, live-verified
+### Recent changes (2026-12-14) — M7 `--audit` Batch 4 implemented, awaiting host smoke
 
-- **▶ Next session: start Batch 4** (before merge). Read the RESUME POINT at
+- **▶ Next:** the user runs `./build.sh --audit-gateway` (digest pin) and
+  `tests/smoke/audit-batch4.sh` on the host; when green, draft the PR to
+  `master` (ask before opening it). RESUME POINT in `docs/audit/aidlc-state.md`.
+- Zero-egress under `--air-gap --audit` now means "nothing left the internal
+  network" (user decision 2026-12-14): `audit_summary.py --air-gap` verifies
+  that every connection and DNS answer is internal (the litellm hop is fine).
+- D2 implemented: under `--audit-decrypt` a client refusing the CA used to
+  leave no record and never recover; now the refusal is logged and that
+  host:port passes through (or keeps failing with `--audit-decrypt-fail-closed`).
+- `MITMPROXY_BASE` pinned by digest (mitmproxy 11.1.3 multi-arch index).
+
+### Earlier (2026-11-17) — M7 `--audit` Batch 3 done, live-verified
+
+- Batch 4 was next (before merge). Read the RESUME POINT at
   the top of `docs/audit/aidlc-state.md`. Batch 3 passed
   `tests/smoke/audit-batch3.sh` 40/40 (after one UDP fix) and the Batch 2
   regression; no `--air-gap` DNS leak on Docker 29.2.1.
@@ -158,7 +171,7 @@ var injection in the launch script.
   2. **Log lands in the agent-accessible project `audit-log/`** (copied there at
      session end) — a later agent session could tamper. Move the final artifact
      outside agent-mounted paths (not `~/.trigon-settings-*` either). Design TBD.
-- Also pending: digest-pin `MITMPROXY_BASE`, run `bats`+shellcheck, then PR.
+- Also pending (done in Batch 4, 2026-12-14): digest-pin `MITMPROXY_BASE`, run `bats`+shellcheck, then PR.
 
 ### Recent changes (2026-08-12) — M7 `--audit` AI-DLC cycle in progress
 

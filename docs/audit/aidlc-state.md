@@ -4,12 +4,74 @@
 - **Project Type**: Brownfield
 - **Feature**: M7 — `--audit` network audit log (+ G6 egress allow-list)
 - **Start Date**: 2026-08-11T13:36:55Z
-- **Last Updated**: 2026-11-17
+- **Last Updated**: 2026-12-14
 - **Branch**: `feature/audit-inception`
-- **Current Stage**: CONSTRUCTION — completion plan, **Batch 3 done and
-  live-verified (2026-11-17, host smoke 40/40); Batch 4 (before merge) next**
+- **Current Stage**: CONSTRUCTION — completion plan, **Batch 4 (before merge)
+  implemented 2026-12-14; awaiting the host smoke run, then the PR draft**
 
-## ▶ RESUME POINT (next session) — start Batch 4 (before merge)
+## ▶ RESUME POINT (next session) — Batch 4: host smoke run, then the PR
+
+**State (2026-12-14):** Batch 4 is implemented and committed; nothing is
+verified in a real container yet. The user runs, on the host:
+
+    cd ~/projects/Trigon && git pull
+    ./build.sh --audit-gateway          # the base is now pinned by digest
+    tests/smoke/audit-batch4.sh
+
+When it is green, draft the PR to `master` (ask before opening it); re-running
+`audit-batch3.sh` as a regression is cheap and worth doing first.
+
+### Batch 4 implementation notes (2026-12-14)
+
+- **Push:** nothing to push at the start; `origin/feature/audit-inception`
+  was already at `40b7106`.
+- **Zero-egress (decided with the user 2026-12-14):** `--air-gap` only takes
+  litellm-proxy providers, so a real air-gapped session connects to the
+  litellm sidecar and resolves its name. The user's draft rule ("0
+  connections; N DNS queries, none resolved") would never certify such a
+  session, so the user accepted the internal-only rule instead:
+  `trigon-up.sh` passes `--air-gap` to `audit_summary.py`, which prints
+  "Zero-egress (air-gapped): verified — …" when every connection that got
+  through has an internal address and no DNS answer is public (failed
+  connects and forwarded queries are counted but don't break the claim),
+  else "NOT verified" with each offender. FR-9, design §3.3/§5.2/§9, README,
+  concepts primer updated. Commit `afad000`.
+- **Digest pin:** `mitmproxy/mitmproxy:11.1.3@sha256:e0deb0df…98d8f` (the
+  multi-arch index, same value from the registry and Docker Hub's API).
+  Needs `./build.sh --audit-gateway`. Commit `f97028d`.
+- **Found and fixed (user chose "implement D2 now"):** against a real
+  mitmdump 11.1.3 (scratchpad venv, reverse mode, addon loaded), a client
+  refusing the session CA left **no record** although mitmproxy had connected
+  upstream, and its retries kept failing: D2's pass-through-SNI default was
+  never implemented and `--audit-decrypt-fail-closed` was a no-op. Added a
+  `tls_failed_client` hook: logs the refusal (`error`, `policy`); under
+  pass-through adds `^host:port$` to `ignore_hosts`, so later connections
+  tunnel opaque and are logged as metadata. Re-checked both policies against
+  mitmdump 11.1.3. Commit `766d733`.
+- **Smoke script** `tests/smoke/audit-batch4.sh` (`278b79b`): decrypt session
+  (A: provider calls decrypted and 2xx, never refused, CA usable, no secrets;
+  B: :80/:443 intercepted, :993/:22 passed through, D2 refusal + retry),
+  headless session (C: Chromium direct + via the Playwright MCP, logged),
+  air-gap session (D: interactive under a pty, probed by `docker exec`;
+  litellm reachable, nothing external resolves or connects, summary
+  verified), preflight checks the gateway is built on the pinned base.
+  Run against a fake docker: 53/53 good; eight broken cases each reported.
+- **Dev checks:** 76/76 bats, 79 python tests, shellcheck clean apart from
+  the old SC2004, `bash -n`/`sh -n`, py_compile.
+
+**What to look at if the smoke run fails:**
+- Preflight "not built on the pinned base" → run `./build.sh --audit-gateway`.
+- A: no decrypted anthropic record / refusals by Claude Code → is
+  `NODE_EXTRA_CA_CERTS` set and the CA readable (probe `ca`)? An OAuth
+  login may talk to other anthropic hosts first; look at `decrypt.out`.
+- B: retry not passed through → `docker logs` of the gateway should show
+  "refused the MITM; passing it through"; SNI vs address matching.
+- C: no iana.org → the agent didn't use the MCP (see `headless.out`); the
+  direct Chromium probe still says whether the browser's egress is logged.
+- D: session never up → litellm health (image pull) or the pty: see
+  `airgap.out`; "NOT verified" → the summary lists each offender.
+
+## Earlier resume point — start Batch 4 (before merge)
 
 **State (2026-11-17):** Batch 3 is committed and live-verified: re-run of
 `tests/smoke/audit-batch3.sh` 40/40 and `audit-batch2.sh` with no FAILs
@@ -365,6 +427,9 @@ location (issue 2) and support concurrent sessions. Batches in order:
   forwarding on `internal: true` networks).
 
 **Batch 4 — before merge:**
+- **Progress (2026-12-14):** implemented (zero-egress definition, digest
+  pin, D2 found unimplemented and implemented, smoke script); awaiting the
+  host run of `tests/smoke/audit-batch4.sh`. Details in the RESUME POINT.
 - Live gates: `--audit-decrypt` doesn't break Claude Code's provider calls (Node
   CA trust); `--air-gap --audit` zero-egress; `--playwright-headless` egress
   transits the gateway.

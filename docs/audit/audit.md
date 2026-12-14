@@ -516,3 +516,42 @@ What's next ? What is in batch 4 ?"
 **Context**: CONSTRUCTION — Batch 3 complete; next: Batch 4.
 
 ---
+
+## Construction — Batch 4 start
+**Timestamp**: 2026-12-14
+**User Input**: "We're starting Batch 4 of the M7 --audit feature in Trigon (/app, branch
+  feature/audit-inception): the before-merge batch. The thesis repo, if mounted,
+  is for reference only: don't edit it.
+
+  1. Read /app/CLAUDE.md, then the "RESUME POINT — start Batch 4" brief at the top
+     of /app/docs/audit/aidlc-state.md and the Batch 4 section of its COMPLETION
+     PLAN. The plan is approved; no new approval gate. Keep aidlc-state.md and
+     audit.md current as in earlier batches (audit.md: my input verbatim).
+  2. First push the 8 unpushed commits (ask me before pushing).
+  3. Settle the --air-gap --audit zero-egress wording with me. Proposal:
+     "0 connections; N DNS queries, none resolved" counts as zero-egress.
+  4. Pin MITMPROXY_BASE by digest; run bats + shellcheck.
+  5. Write tests/smoke/audit-batch4.sh for the live gates (--audit-decrypt with
+     Claude Code's provider calls, decrypt :80/:443 scoping, --air-gap --audit
+     zero-egress, --playwright-headless via the gateway). I run it on the host.
+  6. When green: draft the PR to master (don't open it without asking)."
+**AI Response**: Step 2: nothing to push — `git ls-remote` showed `origin/feature/audit-inception` already at `40b7106` (= HEAD; the reflog shows it was pushed). Step 3: pointed out that `--air-gap` only accepts litellm-proxy providers, so any air-gapped session that uses its model connects to the litellm sidecar (logged since Batch 2) and resolves `litellm` to an internal address; the proposed rule would never certify a real session. Offered: internal-only (recommended: every connection and DNS answer internal; failed connects and forwarded queries don't break it), the proposal as written, or facts only. The user chose to clarify first.
+**Context**: CONSTRUCTION — Batch 4 started; zero-egress definition open.
+
+---
+
+## Construction — Batch 4: zero-egress definition settled
+**Timestamp**: 2026-12-14
+**User Input**: "Ok, I think I understand. Let's go with your recomendation."
+**AI Response**: Implemented the internal-only rule (`afad000`): `audit_summary.py --air-gap` prints "Zero-egress (air-gapped): verified — N connections, all to internal addresses; M DNS queries, none answered with a public address (K forwarded, outcome not logged)[; F failed connect attempts]." or "NOT verified" listing each public/unrecorded connection and publicly answered name; `trigon-up.sh` passes `--air-gap` from finalize; FR-9 revised (noted as a user decision), design §3.3/§5.2/§9, README, concepts primer. Unit tests (9) and bats (3, through the real finalize with a stub docker). Step 4: pinned `MITMPROXY_BASE` to `mitmproxy/mitmproxy:11.1.3@sha256:e0deb0df7edf9f909053f274a067cd1cacb90f5c17d74459e1693179c0b98d8f` (multi-arch index; registry manifest and Docker Hub tag API agree) (`f97028d`); needs `./build.sh --audit-gateway`. While preparing the decrypt gate, found that D2 was never implemented: no `tls_failed_client` hook, `fail_closed` read but unused. Reproduced against a real mitmdump 11.1.3 (scratchpad venv, reverse mode to example.com, addon loaded, AUDIT_DECRYPT=1): a CA-trusting client → decrypted record; a client refusing the CA → handshake fails and **no record** although mitmproxy connected upstream; retries fail the same way. Asked how to handle it: implement D2 now (recommended), log refusals only, or document and fix after merge.
+**Context**: CONSTRUCTION — Batch 4; D2 gap found, awaiting the user's choice.
+
+---
+
+## Construction — Batch 4: D2 implemented, smoke script written (awaiting host run)
+**Timestamp**: 2026-12-14
+**User Input**: "Implement D2 now (Recommended)" (answer to the D2 question)
+**AI Response**: Read mitmproxy 11.1.3's `next_layer._ignore_connection`: `ignore_hosts` is matched against the address and the ClientHello SNI as `host:port`. Added `tls_failed_client` (`766d733`): logs the refusal (`error: "client refused the MITM: …"`, `policy`); under pass-through-SNI adds `^host:port$` to `ignore_hosts` so later connections tunnel opaque and are logged as metadata (show_ignored_hosts); fail-closed keeps refusing, each attempt logged. Re-checked with mitmdump 11.1.3: pass-through → refusal record, then two passed-through records with bytes and the real issuer; fail-closed → three refusal records. Also checked: an upstream with a bad cert is logged via the `error` hook. 6 unit tests; help, README, design §5.1 (`policy` field). Step 5: `tests/smoke/audit-batch4.sh` (`278b79b`) — preflight (gateway built on the pinned base by layer prefix, agent image has Playwright browsers, litellm image, login); A/B decrypt session (agent runs probe.py: CA usable, :80 and :443-with-CA decrypted with paths and no secret, refusal + pass-through retry, :993 TLS and :22 SSH not intercepted; log: anthropic calls decrypted 2xx, never refused, no credential strings); C headless session (Chromium direct to example.org and a tagged name, plus a Playwright MCP navigation to www.iana.org, all logged); D air-gap session (interactive under a pty, probed with `docker exec`: litellm reachable, nothing external resolves or connects, summary "Zero-egress (air-gapped): verified"); chains verify against the printed heads; nothing left behind. Fake-docker runs: 53/53 good; wrong base, leaked secret, refusing provider call, no MCP navigation, public connection / DNS leak under --air-gap, unreachable :993 (SKIP), leftover container each reported. Dev checks: 76/76 bats, 79 python tests, shellcheck (old SC2004 only), bash -n, py_compile. Not verified in a real container.
+**Context**: CONSTRUCTION — Batch 4 implemented; awaiting the user's host smoke run, then the PR draft.
+
+---
