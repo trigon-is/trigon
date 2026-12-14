@@ -35,7 +35,7 @@ decryption) — a compliance artifact with minimal PII surface.
 | D2 | **Decrypt-refusal = pass-through-SNI** (default). Pinned/hostile flows tunneled opaque, logged by destination. `--audit-decrypt-fail-closed` drops them instead. | NFR-10 |
 | D3 | **Log lives in a sidecar-only bind mount** (a private `mktemp -d` dir mounted into the gateway, not the agent). Live during session, agent can't tamper. | NFR-4 |
 | D7 | **Finished log outside every agent mount, hash-chained** (approved 2026-10-05). Exported to `${XDG_STATE_HOME:-~/.local/state}/trigon/audit/<project-slug>/` (root overridable via `TRIGON_AUDIT_DIR`), which is on the G1 mount deny-list; dir 0700, files 0444. Records carry a sha256 chain (schema v2) and the head hash is printed at session end. Replaces the earlier copy into `<project>/audit-log/`, which a later session's agent could edit. | NFR-4, SECURITY-14 |
-| D4 | **Purpose-built gateway image** `trigon-audit-gw` = mitmproxy + iptables (+ procps), built by `./build.sh --audit-gateway`. The stock mitmproxy image lacks `iptables`, which the transparent REDIRECT needs (would exit 127). Base `mitmproxy/mitmproxy` pinned by version (digest before release). Serves both destination-only and decrypt paths. | NFR-6, SECURITY-10/13 |
+| D4 | **Purpose-built gateway image** `trigon-audit-gw` = mitmproxy + iptables (+ procps), built by `./build.sh --audit-gateway`. The stock mitmproxy image lacks `iptables`, which the transparent REDIRECT needs (would exit 127). Base `mitmproxy/mitmproxy:11.1.3` pinned by digest (multi-arch index) in `compose/audit/Dockerfile`. Serves both destination-only and decrypt paths. | NFR-6, SECURITY-10/13 |
 | D5 | **`--audit` + `--playwright-headless` allowed** — headless Chromium stays namespaced, routes through the gateway. `--audit` + `--playwright` (host net) **refused**. | FR-7 |
 | D6 | **Flags:** `--audit`, `--audit-decrypt`, `--audit-allow-degraded`, `--audit-decrypt-fail-closed`. | FR-1, NFR-5 |
 
@@ -173,7 +173,7 @@ decrypt path, MITM CA-accepting flows and pass through the rest.
 
 - Image: `trigon-audit-gw:latest` (D4) — mitmproxy + iptables, built from
   `compose/audit/Dockerfile` via `./build.sh --audit-gateway`. Base pinned by
-  version (digest before release). `trigon-up.sh` fails closed if it is absent.
+  digest (mitmproxy 11.1.3, multi-arch index). `trigon-up.sh` fails closed if it is absent.
 - Caps: `cap_add: [NET_ADMIN]` only; inherits base `cap_drop: ALL` +
   `no-new-privileges` for everything else (NFR-9). *Verify* NET_ADMIN alone
   suffices for the iptables REDIRECT; add nothing broader.
