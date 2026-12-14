@@ -272,7 +272,10 @@ chain is tamper-evident, not a signature (see
 into fail-open). It refuses to combine with `--playwright` (host networking is
 unobservable) or `--root`, and refuses to run as the root user: the gateway
 exempts uid 0 from interception, so a root agent would go unlogged.
-`--air-gap --audit` produces a zero-egress proof.
+`--air-gap --audit` produces a zero-egress proof: the summary states
+"Zero-egress (air-gapped): verified" when every connection (e.g. to the litellm
+sidecar) went to an internal address and no DNS query was answered with a
+public one, and lists whatever broke that otherwise.
 
 Design and rationale: **[docs/audit-design.md](docs/audit-design.md)** and the
 conceptual primer **[docs/audit-concepts.md](docs/audit-concepts.md)**.

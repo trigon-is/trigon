@@ -132,12 +132,24 @@ decryption) — a compliance artifact with minimal PII surface.
 
 ### 3.3 `--air-gap --audit`
 
-- `internal: true` with **no** dual-homed gateway leg → zero egress. The log is
-  an empty/near-empty JSONL and the summary asserts **"0 outbound requests"** as a
-  positive zero-egress proof (FR-9). DNS queries are still logged (and then the
-  summary no longer says zero-egress); whether they resolve depends on Docker's
-  embedded resolver forwarding on internal networks, which
-  `tests/smoke/audit-batch3.sh` checks on the host.
+- `internal: true` with **no** dual-homed gateway leg → zero egress. Zero-egress
+  means *nothing left the internal network*, not an empty log (decided
+  2026-12-14): `--air-gap` needs a litellm-proxy provider, so a real session
+  connects to the litellm sidecar and resolves its name, and every DNS query is
+  logged (§3.1). `trigon-up.sh` passes `--air-gap` to `audit_summary.py`, which
+  states **"Zero-egress (air-gapped): verified"** (FR-9) when
+  - every connection that got through has an internal (private) `dst_ip`, or an
+    internal IP literal as `dst_host` — the gateway's only leg is the internal
+    network, so a public address means the isolation failed; failed connects are
+    not egress and are counted apart;
+  - no DNS answer is a public address.
+  Otherwise it says **NOT verified** and lists each public or unrecorded
+  connection and each publicly answered name. Limit: a forwarded (non-A/AAAA)
+  query has no answer in the log (§3.1); that it did not leave the host rests on
+  Docker's embedded resolver not forwarding on internal networks, which
+  `tests/smoke/audit-batch3.sh` checks on the host (none on Docker 29.2.1). The
+  summary shows how many queries were forwarded. An empty log still gets the
+  plain `0 outbound requests, 0 DNS queries` line.
 
 ## 4. Components
 
@@ -258,6 +270,7 @@ bytes, first/last timestamp, decrypted vs metadata-only counts, blocked
 packets, every unique DNS query name with its count and types, and — when
 there are neither connections nor DNS queries — an explicit
 `0 outbound requests, 0 DNS queries — zero-egress verified` line (FR-9).
+Under `--air-gap` it adds the internal-only zero-egress statement (§3.3).
 Agent-chosen strings (query names, hosts) are escaped for the terminal.
 
 ### 5.3 Location and layout (D7)
@@ -403,6 +416,9 @@ Guards:
   - malformed/partial lines are skipped without crashing (PBT robustness).
   - redaction: no `Authorization`/key/token substrings survive into any output.
   - empty log → "0 outbound requests" summary; a DNS-only log is not zero-egress.
+  - `--air-gap`: internal-only connections and answers → verified; a public
+    connection, an unrecorded address or a public DNS answer → NOT verified;
+    failed connects and forwarded queries don't break the claim.
   - `dns` records: answered / forwarded / failed / multi-question queries, the
     healthcheck sentinel answered and not logged; summary names escaped.
   - hash chain (v2): addon output verifies, and the head is the hash of the last

@@ -139,7 +139,8 @@ story, not a *depth* story:
   deterrent — but it observes, it does not prevent.
 - **Completeness + deny-all egress (`--air-gap`)** gives *prevention by isolation*:
   the external leg is severed, so there is nowhere for data to go. The audit log of
-  such a run is an empty file — a positive proof of zero egress.
+  such a run shows only internal traffic (the agent talking to its local model
+  proxy), and the summary states that as a positive proof of zero egress.
 - **Completeness + an allow-list (the future G6 control)** gives *prevention by
   policy*: the gateway permits only known-good destinations (the provider API, the
   git host) and blocks the rest. This is the natural next step once the enforced

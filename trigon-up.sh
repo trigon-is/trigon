@@ -1100,7 +1100,11 @@ audit_finalize() {
   else
     : > "$jsonl"
   fi
-  if chain="$(python3 "${LIB_DIR}/audit_summary.py" "$jsonl" "$summary")"; then
+  # Under --air-gap the summary may call a session that only talked to its
+  # internal peers (the litellm sidecar) zero-egress (FR-9).
+  local airgap_arg=()
+  [[ $AIR_GAP -eq 1 ]] && airgap_arg=(--air-gap)
+  if chain="$(python3 "${LIB_DIR}/audit_summary.py" ${airgap_arg[@]+"${airgap_arg[@]}"} "$jsonl" "$summary")"; then
     echo "Audit: hash chain ${chain}"
     echo "Audit: keep that head hash outside ${AUDIT_ROOT} — it is what detects a"
     echo "  later truncation or rewrite. Check with:"

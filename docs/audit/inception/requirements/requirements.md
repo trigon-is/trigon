@@ -75,6 +75,10 @@
   interactions defined in Application Design.
 - **FR-9 — `--air-gap --audit`.** Must run and produce an (essentially empty)
   log; the summary states "0 outbound requests" as a positive zero-egress proof.
+  *Revised 2026-12-14 (Batch 4, user decision):* zero-egress means nothing left
+  the internal network — every connection went to an internal address and no
+  DNS query was answered with a public one (the litellm hop and DNS logging
+  make an empty log unrealistic). See `docs/audit-design.md` §3.3.
   With the enforced gateway (FR-3), `--audit` alone already captures *all* egress;
   `--air-gap` additionally guarantees the external leg is severed.
 

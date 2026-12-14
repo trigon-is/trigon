@@ -130,9 +130,16 @@ import os, sys
 sys.path.insert(0, sys.argv[1] + "/compose/audit")
 import audit_addon as a
 prev = a.GENESIS
+# STUB_AIRGAP: what an air-gapped session logs (litellm on the internal net);
+# STUB_AIRGAP=public adds a connection that got out.
+hosts = [("api.anthropic.com", ""), ("github.com", "")]
+if os.environ.get("STUB_AIRGAP"):
+    hosts = [("172.18.0.3", "172.18.0.3")] * 2
+    if os.environ["STUB_AIRGAP"] == "public":
+        hosts.append(("api.anthropic.com", "160.79.104.10"))
 with open(sys.argv[2], "w") as fh:
-    for host in ("api.anthropic.com", "github.com"):
-        line = a.chain_line({"mode": "metadata", "dst_host": host, "dst_port": 443,
+    for host, ip in hosts:
+        line = a.chain_line({"mode": "metadata", "dst_host": host, "dst_ip": ip, "dst_port": 443,
                              "bytes_out": 1, "bytes_in": 2}, prev)
         fh.write(line + "\n")
         prev = a.line_hash(line)
@@ -510,4 +517,32 @@ run_healthcheck() {
   grep -q "Total requests:      2" "$sum"      # dns and blocked records are not requests
   grep -q "DNS queries:         1 (1 unique names)" "$sum"
   grep -q "c2VjcmV0.evil.example" "$sum"
+}
+
+@test "--air-gap --audit: a session that only talked to internal peers is zero-egress" {
+  stub_docker
+  STUB_AIRGAP=1 STUB_DNS=1 PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    run "$TRIGON" "$PROJ" --provider ollama --air-gap --audit
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"Audit: hash chain verified — 3 records"* ]]
+  sum="$(echo "$XDG_STATE_HOME"/trigon/audit/proj-*/summary-trigon-claude-code-*.txt)"
+  grep -q "Zero-egress (air-gapped): verified — 2 connections, all to internal addresses; 1 DNS query, none answered with a public address." "$sum"
+}
+
+@test "--air-gap --audit: a connection to a public address is reported, not called zero-egress" {
+  stub_docker
+  STUB_AIRGAP=public PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    run "$TRIGON" "$PROJ" --provider ollama --air-gap --audit
+  [ "$status" -eq 3 ]
+  sum="$(echo "$XDG_STATE_HOME"/trigon/audit/proj-*/summary-trigon-claude-code-*.txt)"
+  grep -q "Zero-egress (air-gapped): NOT verified — 1 connection to a public or unrecorded address" "$sum"
+  grep -Eq "connection +api.anthropic.com +1" "$sum"
+}
+
+@test "without --air-gap the summary makes no air-gap claim" {
+  stub_docker
+  STUB_AIRGAP=1 PATH="$BATS_TEST_TMPDIR/bin:$PATH" run "$TRIGON" "$PROJ" --audit
+  [ "$status" -eq 3 ]
+  sum="$(echo "$XDG_STATE_HOME"/trigon/audit/proj-*/summary-trigon-claude-code-*.txt)"
+  ! grep -qi "zero-egress" "$sum"
 }

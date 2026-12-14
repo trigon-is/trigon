@@ -684,10 +684,97 @@ class TestDnsSummary(unittest.TestCase):
         junk = [None, 1, "", [], {}, [1, "x"], {"qname": None}, "x" * 300]
         for _ in range(300):
             rec = {"type": "dns"}
-            for key in ("qname", "qtype", "questions", "ts"):
+            for key in ("qname", "qtype", "questions", "ts", "answers", "upstream"):
                 if rng.random() < 0.7:
                     rec[key] = rng.choice(junk)
             audit_summary.format_summary(audit_summary.summarize([rec]))
+            audit_summary.format_summary(audit_summary.summarize([rec]), air_gap=True)
+
+
+class TestAirGapSummary(unittest.TestCase):
+    """`--air-gap --audit`: zero-egress means nothing left the internal network.
+
+    A real air-gapped session talks to the litellm sidecar, so connections and
+    resolved names are expected; they must all be internal addresses (FR-9).
+    """
+
+    def conn(self, ip, host=None, **extra):
+        return dict({"mode": "metadata", "dst_host": host or ip, "dst_ip": ip,
+                     "dst_port": 4000, "bytes_out": 10, "bytes_in": 20,
+                     "ts": "2026-12-14T10:00:00.000Z"}, **extra)
+
+    def dns(self, qname, **extra):
+        return dict({"type": "dns", "qname": qname, "qtype": "A",
+                     "ts": "2026-12-14T10:00:00.000Z"}, **extra)
+
+    def report(self, records, air_gap=True):
+        return audit_summary.format_summary(audit_summary.summarize(records), air_gap=air_gap)
+
+    def test_internal_only_session_is_zero_egress(self):
+        report = self.report([
+            self.conn("172.18.0.3"), self.conn("172.18.0.3"),
+            self.dns("litellm", rcode="NOERROR", answers=["172.18.0.3"]),
+            self.dns("api.anthropic.com", rcode="SERVFAIL", answers=[]),
+            self.dns("x.example", qtype="TXT", upstream="127.0.0.11:53"),
+        ])
+        self.assertIn("Zero-egress (air-gapped): verified — 2 connections, all to internal "
+                      "addresses; 3 DNS queries, none answered with a public address "
+                      "(1 forwarded, outcome not logged).", report)
+        self.assertNotIn("NOT verified", report)
+        self.assertIn("Total requests:      2", report)   # the details still follow
+
+    def test_failed_connects_are_not_egress(self):
+        report = self.report([self.conn("172.18.0.3"),
+                              self.conn("1.1.1.1", error="connect failed: unreachable",
+                                        bytes_out=0, bytes_in=0)])
+        self.assertIn("verified — 1 connection, all to internal addresses; 0 DNS queries", report)
+        self.assertIn("; 1 failed connect attempt.", report)
+
+    def test_a_public_connection_is_not_zero_egress(self):
+        report = self.report([self.conn("172.18.0.3"),
+                              self.conn("104.18.32.47", host="api.anthropic.com")])
+        self.assertIn("Zero-egress (air-gapped): NOT verified — 1 connection to a public "
+                      "or unrecorded address, 0 DNS names answered with a public address:", report)
+        self.assertRegex(report, r"connection +api\.anthropic\.com +1")
+        self.assertNotIn("verified —", report.replace("NOT verified —", ""))
+
+    def test_a_connection_without_an_address_is_not_shown_internal(self):
+        report = self.report([self.conn("", host="example.com")])
+        self.assertIn("NOT verified", report)
+        self.assertRegex(report, r"connection +example\.com +1")
+
+    def test_an_ip_literal_host_counts_when_dst_ip_is_missing(self):
+        report = self.report([self.conn("", host="10.0.0.5")])
+        self.assertIn("Zero-egress (air-gapped): verified", report)
+
+    def test_a_public_dns_answer_is_not_zero_egress(self):
+        report = self.report([self.dns("evil.example", rcode="NOERROR",
+                                       answers=["93.184.216.34", "10.0.0.1"])])
+        self.assertIn("NOT verified — 0 connections to a public or unrecorded address, "
+                      "1 DNS name answered with a public address:", report)
+        self.assertRegex(report, r"dns +evil\.example +93\.184\.216\.34\n")
+        self.assertNotIn("10.0.0.1", report.split("NOT verified")[1].split("Total")[0])
+
+    def test_empty_log_keeps_the_plain_statement(self):
+        report = self.report([])
+        self.assertIn("0 outbound requests, 0 DNS queries — zero-egress verified.", report)
+        self.assertNotIn("air-gapped", report)
+
+    def test_without_air_gap_there_is_no_air_gap_statement(self):
+        report = self.report([self.conn("172.18.0.3")], air_gap=False)
+        self.assertNotIn("zero-egress", report.lower())
+
+    def test_cli_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "s.jsonl")
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write(text_of(chained_lines([self.conn("172.18.0.3")])))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status = audit_summary.main(["audit_summary.py", "--air-gap", log])
+            self.assertEqual(status, 0)
+            self.assertIn("Zero-egress (air-gapped): verified", out.getvalue())
+            self.assertIn("Hash chain:          verified — 1 records", out.getvalue())
 
 
 class TestDecryptPortScope(unittest.TestCase):

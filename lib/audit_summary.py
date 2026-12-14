@@ -2,7 +2,7 @@
 """Summarize a Trigon `--audit` JSON Lines log into a human-readable report.
 
 Usage:
-    audit_summary.py LOGFILE [OUTFILE]
+    audit_summary.py [--air-gap] LOGFILE [OUTFILE]
     audit_summary.py --verify LOGFILE [HEAD]
 
 Reads the JSONL audit log written by the audit gateway (schema v2, see
@@ -12,7 +12,11 @@ timestamps, decrypted-vs-metadata counts, DNS queries (counted apart from
 connections, with every unique query name), and what the gateway refused (the
 "blocked" record: REJECT counters for UDP, ICMP, IPv6, DNS that bypassed the
 gateway, and other protocols). A log with neither connections nor DNS queries
-yields an explicit zero-egress statement (FR-9). With OUTFILE, the summary goes to that file and a
+yields an explicit zero-egress statement (FR-9). With --air-gap (the session ran
+under `--air-gap --audit`) the statement covers a session that did talk to its
+internal peers, e.g. the litellm sidecar: zero-egress is verified when every
+connection went to an internal address and no DNS query was answered with a
+public one (see _airgap_line). With OUTFILE, the summary goes to that file and a
 one-line chain status goes to stdout (trigon-up.sh prints it); the exit status
 is 1 if the chain does not verify.
 
@@ -30,6 +34,7 @@ Importable: parse_log(), summarize(), and format_summary() are pure and are the
 unit under test in tests/test_audit_summary.py.
 """
 import hashlib
+import ipaddress
 import json
 import sys
 import unicodedata
@@ -111,6 +116,18 @@ def _to_int(value):
         return 0
 
 
+def is_internal(addr):
+    """True/False for an internal (non-public) IP address; None if not an IP.
+
+    Under --air-gap the gateway's only leg is an `internal: true` Docker network
+    (private addresses), so a public address here means traffic got out.
+    """
+    try:
+        return ipaddress.ip_address(str(addr)).is_private
+    except ValueError:
+        return None
+
+
 def printable(text):
     """Text safe to print in a terminal: control/format characters escaped.
 
@@ -144,6 +161,11 @@ def summarize(records):
     connections = 0
     dns_queries = 0
     dns_names = {}        # qname -> {"count", "qtypes"}
+    # For the --air-gap statement: where connections went, what DNS answered.
+    not_internal = {}     # connections to a public or unrecorded address: host -> count
+    failed = 0            # connect attempts that failed (no egress)
+    dns_public = {}       # qname -> public answer IPs
+    dns_forwarded = 0     # forwarded upstream; the outcome is not logged
 
     for rec in records:
         if rec.get("type") == "blocked":
@@ -163,11 +185,24 @@ def summarize(records):
                 entry["count"] += 1
                 if q.get("qtype"):
                     entry["qtypes"].add(str(q["qtype"]))
+            answers = rec.get("answers")
+            public = [ip for ip in answers if is_internal(ip) is not True] \
+                if isinstance(answers, list) else []
+            if public:
+                dns_public.setdefault(str(rec.get("qname") or "(none)"), []).extend(
+                    str(ip) for ip in public)
+            if rec.get("upstream") is not None:
+                dns_forwarded += 1
             if isinstance(ts, str) and ts:
                 timestamps.append(ts)
             continue
         connections += 1
         host = rec.get("dst_host") or rec.get("dst_ip") or "(unknown)"
+        if rec.get("error"):
+            failed += 1
+        elif not (is_internal(rec.get("dst_ip")) or is_internal(rec.get("dst_host"))):
+            # Public, or no address recorded: either way not shown to be internal.
+            not_internal[host] = not_internal.get(host, 0) + 1
         port = rec.get("dst_port")
         entry = dests.setdefault(
             host, {"count": 0, "bytes_out": 0, "bytes_in": 0, "ports": set()}
@@ -203,6 +238,10 @@ def summarize(records):
         "last_ts": timestamps[-1] if timestamps else None,
         "blocked": _blocked_counts(blocked),
         "blocked_error": blocked.get("error") if blocked else None,
+        "not_internal": not_internal,
+        "failed_connects": failed,
+        "dns_public": dns_public,
+        "dns_forwarded": dns_forwarded,
     }
 
 
@@ -229,8 +268,52 @@ def _blocked_line(summary):
     return text
 
 
-def format_summary(summary, chain=None):
-    """Render a summary dict (and optional verify_chain result) as a report."""
+def _plural(n, word, plural=None):
+    return "%d %s" % (n, word if n == 1 else (plural or word + "s"))
+
+
+def _airgap_lines(summary):
+    """The zero-egress statement for an `--air-gap --audit` session (FR-9).
+
+    Verified when every connection that got through went to an internal
+    address and no DNS answer was a public address. Failed connects are not
+    egress. Forwarded (non-A/AAAA) queries carry no answer in the log; that they
+    did not leave the host rests on Docker's resolver not forwarding on an
+    internal network, which tests/smoke/audit-batch3.sh checks on the host.
+    """
+    conns = summary["total_requests"] - summary.get("failed_connects", 0)
+    not_internal = summary.get("not_internal", {})
+    dns_public = summary.get("dns_public", {})
+    forwarded = summary.get("dns_forwarded", 0)
+    failed = summary.get("failed_connects", 0)
+    if not not_internal and not dns_public:
+        text = ("Zero-egress (air-gapped): verified — %s, all to internal addresses; "
+                "%s, none answered with a public address"
+                % (_plural(conns, "connection"),
+                   _plural(summary.get("dns_queries", 0), "DNS query", "DNS queries")))
+        if forwarded:
+            text += " (%d forwarded, outcome not logged)" % forwarded
+        if failed:
+            text += "; %s" % _plural(failed, "failed connect attempt")
+        return [text + "."]
+    out = ["Zero-egress (air-gapped): NOT verified — %s to a public or unrecorded address, "
+           "%s answered with a public address:"
+           % (_plural(sum(not_internal.values()), "connection"),
+              _plural(len(dns_public), "DNS name"))]
+    for host, count in sorted(not_internal.items()):
+        out.append("  connection  %-40s %5d" % (printable(host), count))
+    for name, ips in sorted(dns_public.items()):
+        out.append("  dns         %-40s %s"
+                   % (printable(name), ",".join(printable(ip) for ip in sorted(set(ips)))))
+    return out
+
+
+def format_summary(summary, chain=None, air_gap=False):
+    """Render a summary dict (and optional verify_chain result) as a report.
+
+    air_gap: the session ran under `--air-gap --audit`; adds the internal-only
+    zero-egress statement (see _airgap_lines).
+    """
     lines = ["Trigon audit — session summary", "=" * 34]
     if chain is not None:
         lines.append("Hash chain:          %s" % _chain_status(chain))
@@ -243,6 +326,8 @@ def format_summary(summary, chain=None):
             lines.append(blocked)
         return "\n".join(lines) + "\n"
 
+    if air_gap:
+        lines.extend(_airgap_lines(summary))
     lines.append("Total requests:      %d" % summary["total_requests"])
     lines.append("DNS queries:         %d (%d unique names)"
                  % (dns_queries, len(summary.get("dns_names", {}))))
@@ -291,8 +376,11 @@ def _read(log_path):
 
 
 def main(argv):
-    usage = ("Usage: audit_summary.py LOGFILE [OUTFILE]\n"
+    usage = ("Usage: audit_summary.py [--air-gap] LOGFILE [OUTFILE]\n"
              "       audit_summary.py --verify LOGFILE [HEAD]\n")
+    air_gap = len(argv) > 1 and argv[1] == "--air-gap"
+    if air_gap:
+        argv = argv[:1] + argv[2:]
     if len(argv) < 2 or (argv[1] == "--verify" and len(argv) < 3):
         sys.stderr.write(usage)
         return 2
@@ -314,7 +402,7 @@ def main(argv):
 
     text = _read(argv[1])
     chain = verify_chain(text)
-    report = format_summary(summarize(parse_log(text)), chain)
+    report = format_summary(summarize(parse_log(text)), chain, air_gap=air_gap)
 
     if len(argv) > 2:
         with open(argv[2], "w", encoding="utf-8") as out:
