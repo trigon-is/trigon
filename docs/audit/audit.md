@@ -631,3 +631,21 @@ It looks like everything is passing."
 **Context**: CONSTRUCTION — Batch 4 complete; PR drafted, awaiting the user's go-ahead to push/open.
 
 ---
+
+## Construction — Batch 4: branch pushed; PR instructions
+**Timestamp**: 2026-12-15
+**User Input**: "I have pushed the branch .. you can do as you are suggesting regarding the accidentally commited local file ..  Tell me what I should do to merge/PR to master. And what you suggest I put in the PR message."
+**AI Response**: Stopped tracking `.claude/settings.local.json` (`git rm --cached`; the file stays on disk) and added it to `.gitignore`. Saved the PR body as `.git/trigon-pr-body.md` (inside the checkout, never committed) and gave the user the push / `gh pr create` / merge steps and the suggested PR text.
+**Context**: CONSTRUCTION — M7 complete; the user opens and merges the PR.
+
+---
+
+## Post-merge — PR #4 merged without the untrack commit
+**Timestamp**: 2026-12-15
+**User Input**: "Ok, I did this: [pasted: `git push origin feature/audit-inception` (40b7106..99dda7c); `gh pr create …` → https://github.com/trigon-is/trigon/pull/4; `gh pr merge --merge` ("has diverged from local branch", then "Merged pull request #4"); `git switch master && git pull` → "error: The following untracked working tree files would be overwritten by merge: .claude/settings.local.json … Aborting"; `git status`: master behind origin/master by 51, untracked `.claude/` and `audit-log/`]
+
+What should I do about the .claude/settings.local.json in my local computer ?"
+**AI Response**: The push went up to `99dda7c`, so PR #4 merged without `c67d881` (untrack) and `94c897d`; master now tracks the file. The local copy is byte-identical to master's blob (2f42c42). Steps given: back the file up and remove it, pull (fast-forward), land the two remaining commits through a small follow-up PR, pull again (which deletes the file, since master stops tracking it), restore the backup (now ignored). `audit-log/` is pre-D7 logs, ignored once master's .gitignore is pulled.
+**Context**: Post-merge clean-up of M7.
+
+---
