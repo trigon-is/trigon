@@ -124,6 +124,18 @@ with full air-gap operation**. Two usable modes remain:
 True zero-Anthropic-contact operation requires a different agent. OpenCode (M5) has no
 hardcoded Anthropic dependency and is the correct long-term path for this use case.
 
+**Update 2026-12-15 (Claude Code 2.1.283, observed in the M7 Batch 4 smoke test):** the
+blocker is narrower now. Only the **first-run welcome screen** is fatal: with a fresh
+settings dir it checks `api.anthropic.com` and quits (`EAI_AGAIN`). With onboarding
+already completed (`hasCompletedOnboarding: true` in the settings dir's `.claude.json`),
+interactive Claude Code started air-gapped and reached the litellm sidecar with its
+per-session key; its other startup calls (update checks, telemetry) just fail and are
+logged under `--audit`. Not tested yet: a full session with a real local model (and
+how well a small local model copes with Claude Code's prompts — OpenCode may still be
+the better fit). **Known issue, for later:** the launcher could mark onboarding done
+for `--air-gap` sessions; that writes into the settings dir, so it is a decision, not
+a silent fix.
+
 **Gate:** `--provider ollama:qwen2.5-coder:7b` (without `--air-gap`) confirmed reachable via LiteLLM; `curl https://example.com` fails inside an air-gapped container
 
 ---

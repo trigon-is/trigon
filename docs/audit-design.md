@@ -150,6 +150,12 @@ decryption) — a compliance artifact with minimal PII surface.
   `tests/smoke/audit-batch3.sh` checks on the host (none on Docker 29.2.1). The
   summary shows how many queries were forwarded. An empty log still gets the
   plain `0 outbound requests, 0 DNS queries` line.
+- What the log cannot show under `--air-gap`: the internal network has no route
+  out, so the kernel refuses a connect or datagram to an outside address before
+  any packet exists (`ENETUNREACH`). Nothing leaves and nothing reaches the
+  gateway, so such attempts are neither logged nor counted as blocked. Attempts
+  that are routable (an internal peer, a closed port) reach the gateway and are
+  logged, as failed connects where they fail (live-verified, Batch 4 smoke).
 
 ## 4. Components
 

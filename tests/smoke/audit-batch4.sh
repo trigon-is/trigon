@@ -262,6 +262,8 @@ elif MODE == "airgap":
     probe("udp_outside", dns_query("1.1.1.1", "airgap-udp-%s.example.com" % TAG))
     probe("txt_forwarded", dns_query("127.0.0.11", "airgap-txt-%s.example.com" % TAG, 16))
     probe("tcp_public", tls("1.1.1.1", 443, send=False))
+    # Routable but closed: reaches the gateway, whose upstream connect fails.
+    probe("tcp_closed_internal", tls("litellm", 9, send=False))
 results["done"] = True
 save()
 print("PROBE DONE: %s, %d probes, results in %s" % (MODE, len(results) - 2, os.path.basename(OUT)))
@@ -509,6 +511,8 @@ if [[ -f "$PJ" ]]; then
     || fail "a forwarded TXT got answers: $d"
   [[ "$(pr "$PJ" tcp_public ok)" == false ]] && pass "TLS to 1.1.1.1:443 fails ($(pr "$PJ" tcp_public error))" \
     || fail "TLS to 1.1.1.1:443 worked: $(pr "$PJ" tcp_public detail)"
+  [[ "$(pr "$PJ" tcp_closed_internal ok)" == false ]] && pass "a closed internal port (litellm:9) fails ($(pr "$PJ" tcp_closed_internal error))" \
+    || fail "litellm:9 answered: $(pr "$PJ" tcp_closed_internal detail)"
 else
   fail "no $PJ — the probe did not run"
 fi
@@ -523,15 +527,31 @@ def private(ip):
     except ValueError: return False
 print("internal=%d" % sum(1 for r in conns if not r.get("error") and private(r.get("dst_ip", "")) and r.get("bytes_in", 0) > 0))
 print("failed_public=%d" % sum(1 for r in conns if r.get("error") and (r.get("dst_ip") or r.get("dst_host")) == "1.1.1.1"))
+print("failed_internal=%d" % sum(1 for r in conns if r.get("error") and r.get("dst_port") == 9 and private(r.get("dst_ip") or r.get("dst_host", ""))))
 print("tagged=%s" % ",".join(sorted({r["qname"].split("-")[1] for r in dns if TAG in r.get("qname", "")})))
 print("public_answers=%d" % sum(1 for r in dns for ip in (r.get("answers") or []) if not private(ip)))
 ')"
   [[ "$(fact internal "$F")" -ge 1 ]] && pass "the litellm hop is logged as internal traffic with bytes" || fail "no internal connection with bytes in the log"
-  [[ "$(fact failed_public "$F")" -ge 1 ]] && pass "the attempt on 1.1.1.1:443 is logged as failed" || fail "no failed-attempt record for 1.1.1.1:443"
-  [[ "$(fact tagged "$F")" == libc,txt,udp ]] && pass "all three tagged lookups are logged (libc, udp, txt)" || fail "tagged lookups logged: '$(fact tagged "$F")' (expected libc,txt,udp)"
+  # The internal network has no route out, so the kernel refuses packets to an
+  # outside address before they exist (ENETUNREACH, host run 4): nothing leaves,
+  # and there is nothing for the gateway to log. Only what reached it is logged.
+  if [[ "$(pr "$PJ" tcp_public error)" == *"Network is unreachable"* ]]; then
+    [[ "$(fact failed_public "$F")" -eq 0 ]] && pass "1.1.1.1:443 was refused by the kernel (no route), so it never reached the gateway or the log" \
+      || fail "1.1.1.1:443 was unroutable, yet the log has a record for it"
+  else
+    [[ "$(fact failed_public "$F")" -ge 1 ]] && pass "the attempt on 1.1.1.1:443 reached the gateway and is logged as failed" || fail "no failed-attempt record for 1.1.1.1:443"
+  fi
+  [[ "$(fact failed_internal "$F")" -ge 1 ]] && pass "the failed connect to litellm:9 is logged (internal address, with its error)" \
+    || fail "no failed-attempt record for litellm:9"
+  want=libc,txt
+  [[ "$(pr "$PJ" udp_outside error)" == *"Network is unreachable"* ]] || want=libc,txt,udp
+  [[ "$(fact tagged "$F")" == "$want" ]] && pass "the tagged lookups that reached the gateway are logged ($want)" \
+    || fail "tagged lookups logged: '$(fact tagged "$F")' (expected $want)"
   [[ "$(fact public_answers "$F")" -eq 0 ]] && pass "no DNS answer carries a public address" || fail "$(fact public_answers "$F") public DNS answer(s) on an air-gapped session"
   if grep -q '^Zero-egress (air-gapped): verified' "$SUM_A" 2>/dev/null; then
     pass "summary: $(grep '^Zero-egress' "$SUM_A")"
+    grep -q 'failed connect attempt' "$SUM_A" && pass "the summary counts the failed attempt apart (not egress)" \
+      || fail "the summary does not mention the failed connect attempt"
   else
     fail "summary does not verify zero-egress ($SUM_A):"
     while IFS= read -r l; do note "$l"; done < <(sed -n '3,10p' "$SUM_A" 2>/dev/null)
