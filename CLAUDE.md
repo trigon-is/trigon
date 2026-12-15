@@ -9,8 +9,9 @@ no internal orchestration; pipelines are built outside it. User-facing overview:
 
 1. Read `docs/session-start.md` (project primer, "Current state" section) for where
    work left off.
-2. If on a feature branch run as an AI-DLC cycle, read its state file — currently
-   `docs/audit/aidlc-state.md` for the M7 `--audit` feature on `feature/audit-inception`.
+2. If on a feature branch run as an AI-DLC cycle, read its state file. None is
+   active: the M7 `--audit` cycle closed on 2026-12-15 (`docs/audit/aidlc-state.md`
+   keeps its record and the items carried forward).
 3. This repo may be mounted somewhere other than `/app` (e.g. `/app_4` from a
    multi-project session). Use absolute paths; the shell cwd may reset to `/app`.
 

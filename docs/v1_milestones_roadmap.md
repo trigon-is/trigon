@@ -15,7 +15,7 @@ Last updated: 2026-06-13
 | M4 | Data mode (LaTeX) | ⏸ Deferred | 1–2 days |
 | M5 | OpenCode agent | ✅ Done (basic launch confirmed 2026-06-10) | 1 day spike + 2–3 days |
 | M6 | Publication prep | 🔶 In progress (hygiene/docs/CI done; benchmarks + tag remain) | 3–4 days |
-| M7 | Network audit log (`--audit`) | 🔲 Planned | 1–2 days |
+| M7 | Network audit log (`--audit`) | ✅ Done (merged 2026-12-15, PR #4; live-verified) | — |
 
 ---
 
@@ -219,7 +219,21 @@ After M1–M4 stable.
 
 ---
 
-## M7 — Network audit log (`--audit`) 🔲 Planned
+## M7 — Network audit log (`--audit`) ✅ Done
+
+**Delivered 2026-12-15** (PR #4, run as an AI-DLC cycle; record in `docs/audit/`).
+As built, it differs from the plan below where the cycle decided so:
+- an **enforced** gateway (the agent shares the sidecar's netns; all TCP and DNS
+  redirected, other egress rejected and counted), not an observe-only proxy;
+- destination-only by default (SNI + bytes); `--audit-decrypt` opt-in, scoped
+  to :80/:443, with the D2 pass-through policy for clients that refuse the CA;
+- logs are hash-chained JSON Lines **outside** the project
+  (`~/.local/state/trigon/audit/`), not in `audit-log/`;
+- `--air-gap --audit` proves zero egress as "nothing left the internal
+  network" (the litellm hop is internal), not as an empty log.
+Design: `docs/audit-design.md`. Concepts: `docs/audit-concepts.md`.
+
+*Original plan (kept for history):*
 
 After M6. Post-publication feature targeting compliance and public sector use cases.
 

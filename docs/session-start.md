@@ -35,11 +35,13 @@ var injection in the launch script.
 
 ## Current state (as of 2026-12-15)
 
-### Recent changes (2026-12-15) — M7 `--audit` complete, live-verified; PR drafted
+### Recent changes (2026-12-15) — M7 `--audit` merged to `master`; AI-DLC cycle closed
 
-- **▶ Next:** push the branch and open the PR to `master` once the user says
-  so (RESUME POINT in `docs/audit/aidlc-state.md`). Batch 4 passed
-  `tests/smoke/audit-batch4.sh` 60/60 on the host.
+- **No active AI-DLC cycle.** M7 is merged (PR #4, #5) and live-verified
+  (Batch 4 smoke 60/60). Carried-forward items are listed under "CYCLE
+  CLOSED" in `docs/audit/aidlc-state.md`: Claude Code + `--air-gap`
+  first-run screen, pinned-image maintenance, `.playwright-mcp/` in the
+  project, the G6 allow-list.
 - Also fixed in Batch 4: the LiteLLM sidecar (its 2026-12-13 image runs as
   uid 65532 and needs a master key; config was 0600 and keyed configs were
   invalid YAML; the agent no longer gets the upstream key) and pinned it by
@@ -402,7 +404,7 @@ Current status summary:
 | M4 | Data mode (LaTeX) | ⏸ Deferred |
 | M5 | OpenCode agent | ✅ Done (basic launch confirmed 2026-06-10, further testing indicated) |
 | M6 | Publication prep | 🔶 In progress (hygiene + docs + CI done; benchmarks + `v0.1.0` tag remain) |
-| M7 | Network audit log (`--audit`) | 🔶 Implemented 2026-08-15 (live-container verification parked) |
+| M7 | Network audit log (`--audit`) | ✅ Done (merged 2026-12-15, PR #4; live-verified) |
 
 ---
 

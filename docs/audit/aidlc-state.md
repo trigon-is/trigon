@@ -5,12 +5,34 @@
 - **Feature**: M7 — `--audit` network audit log (+ G6 egress allow-list)
 - **Start Date**: 2026-08-11T13:36:55Z
 - **Last Updated**: 2026-12-15
-- **Branch**: `feature/audit-inception`
-- **Current Stage**: CONSTRUCTION — completion plan, **Batch 4 done and
-  live-verified (2026-12-15, host smoke `audit-batch4.sh` 60/60); PR to
-  `master` drafted, not opened**
+- **Branch**: `feature/audit-inception` (merged into `master`; branch can be deleted)
+- **Current Stage**: **CYCLE CLOSED 2026-12-15.** Construction complete and
+  live-verified; merged to `master` via PR #4 (+ PR #5, untracking
+  `.claude/settings.local.json`).
 
-## ▶ RESUME POINT (next session) — open the PR to `master`
+## ■ CYCLE CLOSED (2026-12-15)
+
+M7 `--audit` is on `master`. All four completion-plan batches are done and
+live-verified on Docker 29.2.1 (host smoke: batch1 18/18, batch2 30/30,
+batch3 40/40, batch4 60/60; batch1 re-run from `master` after the merge
+18/18). Final dev checks: 84/84 bats, 79 python tests, shellcheck clean apart
+from the old SC2004.
+
+**Carried forward (not part of this cycle; pick up as separate work):**
+- Claude Code under `--air-gap` with a fresh settings dir quits on its
+  first-run welcome screen (it checks api.anthropic.com). The launcher could
+  mark onboarding done, but that writes into the settings dir — a decision.
+  See `docs/v1_milestones_roadmap.md` M3 (update 2026-12-15).
+- Pinned images (mitmproxy base, LiteLLM sidecar) need deliberate bumps:
+  CLAUDE.md "Pinned images".
+- The Playwright MCP writes `.playwright-mcp/` (snapshots, console logs) into
+  the project directory.
+- Out of scope this cycle by decision: the G6 egress allow-list (enforcement)
+  — the enforced gateway is the place to add it.
+
+The history below is kept as it was written.
+
+## Earlier resume point — open the PR to `master`
 
 **State (2026-12-15):** all four completion-plan batches are done and
 live-verified (Batch 4: 60/60 on run 5). The PR description is drafted (in
@@ -544,6 +566,9 @@ needed) — see `docs/audit-design.md` §10.
 - [x] Construction — Code Generation + Build & Test **complete, host-verified**
   (live-container verification parked); Functional/NFR/Infra Design folded into
   Application Design
+- [x] Construction completion plan (Batches 1–4) — **live-verified**, 2026-11-01 …
+  2026-12-15
+- [x] Merged to `master` — PR #4 + #5, **2026-12-15. Cycle closed.**
 
 ## Extension Configuration
 | Extension | Enabled | Mode | Decided At |
