@@ -631,3 +631,11 @@ It looks like everything is passing."
 **Context**: CONSTRUCTION — Batch 4 complete; PR drafted, awaiting the user's go-ahead to push/open.
 
 ---
+
+## Construction — Batch 4: branch pushed; PR instructions
+**Timestamp**: 2026-12-15
+**User Input**: "I have pushed the branch .. you can do as you are suggesting regarding the accidentally commited local file ..  Tell me what I should do to merge/PR to master. And what you suggest I put in the PR message."
+**AI Response**: Stopped tracking `.claude/settings.local.json` (`git rm --cached`; the file stays on disk) and added it to `.gitignore`. Saved the PR body as `.git/trigon-pr-body.md` (inside the checkout, never committed) and gave the user the push / `gh pr create` / merge steps and the suggested PR text.
+**Context**: CONSTRUCTION — M7 complete; the user opens and merges the PR.
+
+---
