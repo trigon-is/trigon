@@ -277,6 +277,12 @@ newest_log() {
   # shellcheck disable=SC2012  # our own paths; newest first is the point
   ls -t "$AUDIT_ROOT"/*/session-trigon-"$1"-*.jsonl 2>/dev/null | head -1
 }
+# tail_of FILE [N] → the end of a session's output, terminal escapes stripped,
+# printed as notes (so a FAIL comes with its evidence).
+tail_of() {
+  sed -e 's/\x1b\[[0-9;?]*[a-zA-Z]//g' -e 's/\r/\n/g' "$1" 2>/dev/null | grep -v '^[[:space:]]*$' \
+    | tail -"${2:-12}" | while IFS= read -r l; do note "| $l"; done
+}
 summary_of() { local b; b="$(basename "$1" .jsonl)"; echo "$(dirname "$1")/summary-${b#session-}.txt"; }
 # facts LOG SCRIPT → run a Python snippet over the parsed records (`recs`).
 facts() {
@@ -428,7 +434,7 @@ print("budp=%s" % ((b[-1].get("blocked", {}).get("udp", {}).get("packets", "?"))
   [[ "$(fact org "$F")" -ge 1 ]] && pass "Chromium's example.org connection is logged with bytes" || fail "no example.org connection in the log"
   [[ "$(fact tagged "$F")" -ge 1 ]] && pass "Chromium's DNS lookup chromium-$TAG.example.com is logged" || fail "Chromium's tagged DNS lookup is not in the log"
   [[ "$(fact iana "$F")" -ge 1 ]] && pass "the Playwright MCP navigation (www.iana.org) is logged" \
-    || fail "no iana.org connection — did the agent use the Playwright MCP? (see $WORK/headless.out)"
+    || { fail "no iana.org connection — did the agent use the Playwright MCP? The agent said:"; tail_of "$WORK/headless.out" 14; }
   [[ "$(fact anth "$F")" -ge 1 ]] && pass "the agent's own provider calls are logged too" || note "no *.anthropic.com connection logged (fine with a non-Anthropic provider)"
   note "blocked udp packets (Chromium's QUIC attempts are refused and fall back to TCP): $(fact budp "$F")"
   verify_head "$LOG_H" "$WORK/headless.out"
@@ -448,6 +454,11 @@ run_in_pty() {
     script -q /dev/null "$@"
   fi
 }
+# Claude Code's first-run welcome screen checks api.anthropic.com and quits
+# when it can't reach it, which air-gapped it never can (host run 3). Mark
+# onboarding done in this session's own fresh settings dir.
+printf '{"hasCompletedOnboarding": true, "projects": {"/app": {"hasTrustDialogAccepted": true}}}\n' \
+  > "$WORK/settings-airgap/.claude.json"
 mkfifo "$WORK/airgap.stdin"
 note "provider: $AIRGAP_PROVIDER (no model is called; only the sidecar hop matters); output: $WORK/airgap.out"
 CLAUDE_SETTINGS_DIR="$WORK/settings-airgap" run_in_pty "$TRIGON" "$WORK/airgap" --name smoke-airgap \
@@ -469,7 +480,8 @@ if [[ -n "$up" ]]; then
   sleep 2
   docker stop -t 10 smoke-airgap >/dev/null 2>&1
 else
-  fail "smoke-airgap never came up — see $WORK/airgap.out"
+  fail "smoke-airgap never came up (or exited within a second) — end of $WORK/airgap.out:"
+  tail_of "$WORK/airgap.out" 14
 fi
 for _ in $(seq 1 90); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
 exec 7>&-
