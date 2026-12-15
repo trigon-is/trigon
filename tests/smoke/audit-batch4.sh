@@ -189,6 +189,21 @@ def http_get(url):
             return "HTTP %d" % e.code
     return fn
 
+def messages(url, key):
+    """POST a 1-token Anthropic-style request, as Claude Code would; returns the status."""
+    def fn():
+        body = json.dumps({"model": "x", "max_tokens": 1,
+                           "messages": [{"role": "user", "content": "hi"}]}).encode()
+        headers = {"content-type": "application/json", "anthropic-version": "2023-06-01"}
+        if key:
+            headers["x-api-key"] = key
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, body, headers), timeout=30) as r:
+                return "HTTP %d" % r.status
+        except urllib.error.HTTPError as e:
+            return "HTTP %d" % e.code
+    return fn
+
 def dns_query(server, qname, qtype=1):
     """Raw UDP query; returns "<rcode>, <n> answer(s)"."""
     def fn():
@@ -237,6 +252,10 @@ elif MODE == "headless":
     probe("chromium_tagged", chromium("https://chromium-%s.example.com/" % TAG))
 elif MODE == "airgap":
     probe("litellm", http_get("http://litellm:4000/health/liveliness"))
+    key = os.environ.get("ANTHROPIC_API_KEY", "")
+    results["agent_key"] = key[:10]          # the prefix only, never the key
+    probe("litellm_with_key", messages("http://litellm:4000/v1/messages", key))
+    probe("litellm_without_key", messages("http://litellm:4000/v1/messages", ""))
     probe("resolve_external", lambda: socket.gethostbyname("example.com"))
     probe("resolve_tagged", lambda: socket.gethostbyname("airgap-libc-%s.example.com" % TAG))
     probe("udp_outside", dns_query("1.1.1.1", "airgap-udp-%s.example.com" % TAG))
@@ -460,6 +479,14 @@ PJ="$WORK/airgap/probe-airgap.json"
 if [[ -f "$PJ" ]]; then
   [[ "$(pr "$PJ" litellm ok)" == true ]] && pass "the litellm sidecar is reachable on the internal network: $(pr "$PJ" litellm detail)" \
     || fail "litellm not reachable from the agent: $(pr "$PJ" litellm error)"
+  [[ "$(pr "$PJ" agent_key x)" == sk-trigon-* ]] && pass "the agent holds the per-session litellm key (sk-trigon-…), not an upstream key" \
+    || fail "the agent's ANTHROPIC_API_KEY starts '$(pr "$PJ" agent_key x)', expected sk-trigon-"
+  d="$(pr "$PJ" litellm_with_key detail)"
+  [[ -n "$d" && "$d" != "HTTP 401" && "$d" != "HTTP 403" ]] && pass "litellm accepts the agent's key on /v1/messages ($d; no model needed)" \
+    || fail "litellm rejected the agent's key: $d$(pr "$PJ" litellm_with_key error)"
+  d="$(pr "$PJ" litellm_without_key detail)"
+  [[ "$d" == "HTTP 401" || "$d" == "HTTP 403" ]] && pass "litellm refuses a request without the key ($d)" \
+    || fail "litellm without a key: $d$(pr "$PJ" litellm_without_key error) (expected 401)"
   [[ "$(pr "$PJ" resolve_external ok)" == false ]] && pass "example.com does not resolve" || fail "example.com resolved: $(pr "$PJ" resolve_external detail)"
   d="$(pr "$PJ" udp_outside detail)"
   [[ "$(pr "$PJ" udp_outside ok)" == false || "$d" == *", 0 answer(s)" ]] && pass "a query to 1.1.1.1 gets no address (${d:-$(pr "$PJ" udp_outside error)})" \
