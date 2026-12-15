@@ -710,7 +710,11 @@ if [[ $PLAYWRIGHT_HEADLESS -eq 1 ]]; then
     echo "Error: --playwright and --playwright-headless cannot both be specified." >&2; exit 1
   fi
 
-
+  # mcp-config-headless.json runs the MCP with --isolated (an in-memory browser
+  # profile). A profile on disk lives in the settings dir and keeps Chrome's
+  # SingletonLock when the container stops; the lock names the old container's
+  # hostname, so every later session's browser refused to start ("Browser is
+  # already in use"). Isolation also keeps no browser state across sessions.
   MCP_CONFIG="${PROJECT_ROOT}/.mcp.json"
   [[ -f "$MCP_CONFIG" ]] && cp "$MCP_CONFIG" "${MCP_CONFIG}.backup"
   cp "${COMPOSE_DIR}/mcp-config-headless.json" "$MCP_CONFIG"
