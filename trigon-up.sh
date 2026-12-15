@@ -515,28 +515,29 @@ if [[ "$PROVIDER_TYPE" == "litellm-proxy" ]]; then
     exit 1
   fi
 
-  # Build LiteLLM config YAML (unless user supplied their own)
+  # The LiteLLM image runs as uid 65532 (since its 2026-12-13 build), so the
+  # config must be readable by others: it never holds a secret. The generated
+  # one is written after API key resolution (write_litellm_config, below).
   if [[ -n "$LITELLM_USER_CONFIG" ]]; then
     LITELLM_CONFIG="$LITELLM_USER_CONFIG"
+    if [[ -z "$(find "$LITELLM_CONFIG" -perm -0004 2>/dev/null)" ]]; then
+      echo "Warning: ${LITELLM_CONFIG} is not readable by other users; the LiteLLM" >&2
+      echo "  image runs as uid 65532 and will fail to read it (chmod o+r, keep keys out" >&2
+      echo "  of it: api_key: os.environ/VAR)." >&2
+    fi
   else
     LITELLM_CONFIG="$(mktemp_yml)"
     TEMP_FILES+=("$LITELLM_CONFIG")
-    FULL_MODEL="${PROVIDER_LITELLM_PREFIX}${PROVIDER_MODEL}"
-    {
-      printf 'model_list:\n'
-      printf '  - model_name: %s\n' "$PROVIDER_MODEL"
-      printf '    litellm_params:\n'
-      printf '      model: %s\n' "$FULL_MODEL"
-      [[ -n "$PROVIDER_LITELLM_API_BASE" ]] && printf '      api_base: %s\n' "$PROVIDER_LITELLM_API_BASE"
-      if [[ "${PROVIDER_SUPPORTS_THINKING:-}" == "false" ]]; then
-        printf '    model_info:\n'
-        printf '      supports_thinking: false\n'
-      fi
-      printf 'litellm_settings:\n'
-      printf '  drop_params: true\n'
-    } > "$LITELLM_CONFIG"
   fi
   export LITELLM_CONFIG
+
+  # Per-session master key: LiteLLM refuses to start without one, and it is the
+  # only key the agent gets — the upstream provider key stays in the sidecar
+  # (threat-model G2). Both reach litellm by name only, from this environment,
+  # so neither is written to a file.
+  LITELLM_MASTER_KEY="sk-trigon-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  export LITELLM_MASTER_KEY
+  export TRIGON_UPSTREAM_API_KEY=""
 
   # Generate compose fragment for the sidecar
   LITELLM_COMPOSE="$(mktemp_yml)"
@@ -559,6 +560,8 @@ services:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - AWS_REGION=${AWS_REGION:-us-east-1}
+      - LITELLM_MASTER_KEY
+      - TRIGON_UPSTREAM_API_KEY
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness')\" 2>/dev/null || exit 1"]
       interval: 3s
@@ -607,12 +610,30 @@ if [[ -n "$API_KEY_VALUE" ]]; then
       echo "API key loaded (\$$PROVIDER_API_KEY_ENV) — API billing active."
       ;;
     litellm-proxy)
-      # Append key to the generated litellm config (no-op for user-supplied config)
-      if [[ -z "$LITELLM_USER_CONFIG" ]]; then
-        printf '      api_key: %s\n' "$API_KEY_VALUE" >> "$LITELLM_CONFIG"
-      fi
+      # The sidecar reads it from its environment (os.environ/ in the config).
+      TRIGON_UPSTREAM_API_KEY="$API_KEY_VALUE"
       ;;
   esac
+fi
+
+# Generated LiteLLM config: references the upstream key by env var name only,
+# so the file holds no secret and can be world-readable (uid 65532 reads it).
+if [[ "$PROVIDER_TYPE" == "litellm-proxy" && -z "$LITELLM_USER_CONFIG" ]]; then
+  {
+    printf 'model_list:\n'
+    printf '  - model_name: %s\n' "$PROVIDER_MODEL"
+    printf '    litellm_params:\n'
+    printf '      model: %s\n' "${PROVIDER_LITELLM_PREFIX}${PROVIDER_MODEL}"
+    [[ -n "$PROVIDER_LITELLM_API_BASE" ]] && printf '      api_base: %s\n' "$PROVIDER_LITELLM_API_BASE"
+    [[ -n "$TRIGON_UPSTREAM_API_KEY" ]] && printf '      api_key: os.environ/TRIGON_UPSTREAM_API_KEY\n'
+    if [[ "${PROVIDER_SUPPORTS_THINKING:-}" == "false" ]]; then
+      printf '    model_info:\n'
+      printf '      supports_thinking: false\n'
+    fi
+    printf 'litellm_settings:\n'
+    printf '  drop_params: true\n'
+  } > "$LITELLM_CONFIG"
+  chmod 644 "$LITELLM_CONFIG"
 fi
 
 # ── Provider env var injection ────────────────────────────────────────────────
@@ -628,8 +649,9 @@ case "$PROVIDER_TYPE" in
   litellm-proxy)
     EXTRA_ARGS+=(-e "ANTHROPIC_BASE_URL=http://litellm:4000")
     EXTRA_ARGS+=(-e "ANTHROPIC_MODEL=${PROVIDER_MODEL}")
-    # Both Claude Code and OpenCode require a non-empty API key for proxied endpoints
-    EXTRA_ARGS+=(-e "ANTHROPIC_API_KEY=${API_KEY_VALUE:-sk-litellm-passthrough}")
+    # The agent authenticates to the sidecar with the per-session master key;
+    # it never sees the upstream provider key (G2).
+    EXTRA_ARGS+=(-e "ANTHROPIC_API_KEY=${LITELLM_MASTER_KEY}")
     ;;
 esac
 
@@ -982,7 +1004,7 @@ if [[ $AUDIT -eq 1 ]]; then
 fi
 
 # ── Auth conflict guard (claude-code only) ────────────────────────────────────
-# litellm-proxy always injects a dummy ANTHROPIC_API_KEY; a pre-existing
+# litellm-proxy always injects an ANTHROPIC_API_KEY (its per-session key); a pre-existing
 # claude.ai OAuth session in the settings dir will conflict with it.
 if [[ "$AGENT" == "claude-code" ]]; then
   _will_inject_key=0

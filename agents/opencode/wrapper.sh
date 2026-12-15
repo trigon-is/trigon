@@ -43,7 +43,7 @@ EOF
   litellm-proxy)
     # LiteLLM sidecar exposes an Anthropic-compatible API at http://litellm:4000.
     # Point OpenCode's anthropic provider at the sidecar.
-    # Note: ANTHROPIC_API_KEY is already set to sk-litellm-passthrough by trigon-up.sh.
+    # Note: ANTHROPIC_API_KEY is already set to the per-session litellm master key by trigon-up.sh.
     MODEL="${TRIGON_PROVIDER_MODEL:-default-model}"
     cat > "$OPENCODE_CONFIG_FILE" <<EOF
 {

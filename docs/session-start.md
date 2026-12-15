@@ -307,7 +307,8 @@ container varies per session — check the volume list).
 - `ANTHROPIC_MODEL` only injected when user explicitly specifies a model (avoids
   overriding Claude Code's default for `--provider anthropic`)
 - Litellm-proxy gets a dummy `ANTHROPIC_API_KEY=sk-litellm-passthrough` so Claude
-  Code's auth check passes against the local sidecar
+  Code's auth check passes against the local sidecar *(superseded 2026-12-15: the
+  agent gets a per-session `LITELLM_MASTER_KEY`; the upstream key stays in the sidecar)*
 - `--security` flag still works as a backward-compat alias for `--mode security`
 - Playwright: now a dynamically generated compose fragment with `network_mode: host`
   (replaces the old sed hack on compose.yml); incompatible with litellm (detected + errored)
