@@ -21,7 +21,15 @@
 #
 # Needs Docker, eBPF and sudo, so run it on the host as your normal user (not
 # with sudo: --audit refuses uid 0). It asks for your sudo password once and
-# runs only agentsight (plus chown/kill/rm on its own files) as root:
+# runs only agentsight (plus chown/kill/rm on its own files) as root.
+#
+# The release binaries need glibc 2.39 (built on Ubuntu 24.04). On an older
+# host (22.04: 2.35) the script runs the same pinned binary in a privileged
+# Ubuntu 24.04 container with the host's PID namespace (upstream's docs/
+# docker.md recipe, minus the host /usr and /lib mounts that would bring the
+# old glibc back). The binary is bind-mounted read-only, so the sha256 pin
+# still holds. Container mode differs in one way: step 1 attaches to an
+# already-started claude instead of launching it under record.
 #
 #   tests/spike/agentsight-spike.sh                 # all steps, ~20–30 min
 #   SPIKE_STEPS="1 2 5 7" tests/spike/agentsight-spike.sh
@@ -39,6 +47,11 @@ AS_VERSION="v1.0.36"   # 2026-11-26; pinned for the spike
 AS_SHA256_x86_64="d501f5626ac3c132e7071533cc8991e0d07af78554a2b46d0e6d907fed5c831e"
 AS_SHA256_aarch64="95e0c853494d9cbfb6a276ecd398f1b864e5784fe60e1f22be500e2009a2bede"
 GO_IMAGE="${SPIKE_GO_IMAGE:-golang:1.23-alpine}"   # builds the static Go probe (step 5)
+# Container mode only: AgentSight's runner image. ubuntu:24.04 index digest
+# (2026-12-15); libelf for the embedded probes; the docker CLI for docker://.
+RUNNER_BASE="ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+RUNNER_CLI="${SPIKE_DOCKER_CLI_IMAGE:-docker:27-cli}"
+RUNNER="trigon-spike-agentsight-runner:$AS_VERSION"
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TRIGON="${SPIKE_TRIGON:-$REPO/trigon-up.sh}"
@@ -70,6 +83,15 @@ end_step() {
   elif (( PASSES == CUR_P )); then v=SKIP; fi
   RESULTS="$RESULTS $CUR:$v"
 }
+# Container mode: the pinned binary, read-only, in the runner image. One-shot
+# commands (report, --version) run unprivileged as the user; recorders run
+# privileged in the host PID namespace (see rec_start).
+DOCKER_SOCK="${DOCKER_HOST:-unix:///var/run/docker.sock}"; DOCKER_SOCK="${DOCKER_SOCK#unix://}"
+as_oneshot() {
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$AS:/usr/local/bin/agentsight:ro" \
+    -v "$WORK:$WORK" -w "$WORK" "$RUNNER" agentsight "$@"
+}
+as_report() { if [[ $AS_MODE == host ]]; then "$AS" "$@"; else as_oneshot "$@"; fi; }
 verdict() { local r; for r in $RESULTS; do [[ "${r%%:*}" == "$1" ]] && { echo "${r#*:}"; return; }; done; echo "not run"; }
 
 # ── 0. Preflight ──────────────────────────────────────────────────────────────
@@ -94,28 +116,62 @@ if [[ -z "$AS" || ! -x "$AS" ]]; then
 fi
 as_sha="$(sha256sum "$AS" | cut -d' ' -f1)"
 if [[ "$as_sha" == "$AS_SHA" ]]; then
-  pass "$AS is the pinned $AS_VERSION ($AS_ASSET, sha256 ${AS_SHA:0:12}…; reports '$("$AS" --version 2>&1 | head -1)')"
+  pass "$AS is the pinned $AS_VERSION ($AS_ASSET, sha256 ${AS_SHA:0:12}…)"
 else
-  fail "$AS is not the pinned $AS_VERSION $AS_ASSET (sha256 ${as_sha:0:12}…, '$("$AS" --version 2>&1 | head -1)')"
+  fail "$AS is not the pinned $AS_VERSION $AS_ASSET (sha256 ${as_sha:0:12}…)"
   install_hint; exit 1
+fi
+note "sudo is needed for the eBPF probes (agentsight) and for kill/chown/rm on its own files"
+sudo -v || { fail "sudo failed"; exit 1; }
+( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) &
+SUDO_KEEPALIVE=$!
+pass "sudo ok"
+case "$WORK" in /|"") fail "refusing SPIKE_WORK='$WORK'"; exit 1 ;; esac
+sudo -n rm -rf "$WORK" || { fail "could not clear $WORK"; exit 1; }
+mkdir -p "$WORK/as" && chmod 0700 "$WORK"
+note "work dir: $WORK (captures land in $WORK/as)"
+
+# host: run the binary directly; container: it can't run here (glibc).
+if asv="$("$AS" --version 2>&1)"; then
+  AS_MODE=host; note "runs on this host: $(head -1 <<<"$asv")"
+elif grep -q GLIBC <<<"$asv"; then
+  AS_MODE=container
+  info "this host's glibc ($(ldd --version 2>/dev/null | head -1 | awk '{print $NF}')) is too old for the release binary — running it in an Ubuntu 24.04 container"
+  note "$(head -1 <<<"$asv")"
+  if docker build -q -t "$RUNNER" - >"$WORK/runner-build.log" 2>&1 <<DOCKERFILE
+FROM $RUNNER_CLI AS cli
+FROM $RUNNER_BASE
+RUN apt-get update && apt-get install -y --no-install-recommends libelf1t64 zlib1g ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=cli /usr/local/bin/docker /usr/local/bin/docker
+DOCKERFILE
+  then
+    pass "built the runner image $RUNNER"
+  else
+    fail "could not build the runner image:"; tail -5 "$WORK/runner-build.log"; exit 1
+  fi
+  if asv="$(as_oneshot --version 2>&1)"; then
+    pass "runs in the container: $(head -1 <<<"$asv")"
+  else
+    fail "agentsight does not run in the runner container either:"; note "$asv"; exit 1
+  fi
+else
+  fail "$AS --version fails:"; note "$asv"; exit 1
 fi
 # A binary run as root must not be writable by the user (or anyone else).
 if [[ -w "$AS" || "$(stat -c %u "$AS")" != 0 ]]; then
   note "warning: $AS is not root-owned/read-only — anything that can write it gets root via this script's sudo"
 fi
 
-note "sudo is needed for the eBPF probes (agentsight) and for kill/chown/rm on its own files"
-sudo -v || { fail "sudo failed"; exit 1; }
-( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) &
-SUDO_KEEPALIVE=$!
-pass "sudo ok"
 
 AS_DOCKER=1
-if sudo -n docker version >/dev/null 2>&1; then
+if [[ $AS_MODE == container ]] && [[ -S "$DOCKER_SOCK" ]] && docker run --rm -v "$DOCKER_SOCK:/var/run/docker.sock" "$RUNNER" docker version >/dev/null 2>&1; then
+  pass "the runner container reaches this Docker daemon (AgentSight's docker:// lookup runs 'docker inspect' in it)"
+elif [[ $AS_MODE == host ]] && sudo -n docker version >/dev/null 2>&1; then
   pass "root reaches the same Docker daemon (AgentSight's docker:// lookup runs 'docker inspect' as root)"
 else
   AS_DOCKER=0
-  info "root can't reach Docker (rootless Docker or a user context?) — targets fall back to /proc/<pid>/exe instead of docker://"
+  info "AgentSight can't reach this Docker daemon (rootless Docker or a user context?) — targets fall back to /proc/<pid>/exe instead of docker://"
 fi
 
 if docker run --rm --entrypoint sh "$CLAUDE_IMAGE" -c 'command -v claude && command -v curl && command -v python3 && command -v node' >/dev/null 2>&1; then
@@ -137,10 +193,6 @@ else
   exit 1
 fi
 
-case "$WORK" in /|"") fail "refusing SPIKE_WORK='$WORK'"; exit 1 ;; esac
-sudo -n rm -rf "$WORK" || { fail "could not clear $WORK"; exit 1; }
-mkdir -p "$WORK/as" && chmod 0700 "$WORK"
-note "work dir: $WORK (captures land in $WORK/as)"
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 # q.py: read-only queries over AgentSight DBs (schema: ext/analysis/src/sinks/
@@ -302,12 +354,28 @@ kv() { sed -n "s/.*\\b$1=\\([^ ]*\\).*/\\1/p" <<<"$2"; }
 # Recorders run as root in the background; NAME.pid holds agentsight's own PID
 # (the sudo wrapper's PID is only used to reap it).
 rec_start() {   # rec_start NAME agentsight-args… (stdout+stderr → NAME.log)
-  local name="$1"; shift
-  # shellcheck disable=SC2024  # the log is ours on purpose; only agentsight runs as root
-  sudo -n sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$WORK/as/$name.pid" "$AS" "$@" \
-    >"$WORK/as/$name.log" 2>&1 </dev/null &
-  echo $! >"$WORK/as/$name.sudo"
-  local i
+  local name="$1" i p; shift
+  if [[ $AS_MODE == host ]]; then
+    # shellcheck disable=SC2024  # the log is ours on purpose; only agentsight runs as root
+    sudo -n sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$WORK/as/$name.pid" "$AS" "$@" \
+      >"$WORK/as/$name.log" 2>&1 </dev/null &
+    echo $! >"$WORK/as/$name.sudo"
+  else
+    # --pid=host: /proc and every PID are the host's, so -p, /proc/<pid>/exe
+    # and the uprobes work as on the host; agentsight's PID in the container
+    # is its host PID (stopped with kill, as in host mode).
+    local sock=(); [[ $AS_DOCKER -eq 1 ]] && sock=(-v "$DOCKER_SOCK:/var/run/docker.sock")
+    docker rm -f "spike-as-$name" >/dev/null 2>&1
+    docker run --rm --name "spike-as-$name" --privileged --pid=host -v /sys:/sys:ro \
+      -v "$AS:/usr/local/bin/agentsight:ro" -v "$WORK:$WORK" -w "$WORK" ${sock[@]+"${sock[@]}"} \
+      "$RUNNER" agentsight "$@" >"$WORK/as/$name.log" 2>&1 </dev/null &
+    echo $! >"$WORK/as/$name.sudo"
+    for i in $(seq 1 30); do
+      p="$(docker inspect -f '{{.State.Pid}}' "spike-as-$name" 2>/dev/null)"
+      [[ -n "$p" && "$p" != 0 ]] && { echo "$p" >"$WORK/as/$name.pid"; break; }
+      sleep 1
+    done
+  fi
   for i in 1 2 3 4 5 6 7 8 9 10; do
     sleep 1
     if ! sudo -n kill -0 "$(cat "$WORK/as/$name.pid" 2>/dev/null || echo 0)" 2>/dev/null; then
@@ -336,8 +404,12 @@ cleanup() {
   for f in "$WORK"/as/*.pid; do
     [[ -f "$f" ]] && sudo -n kill -TERM "$(cat "$f")" 2>/dev/null
   done
-  sleep 2; sudo -n chown -R "$(id -u):$(id -g)" "$WORK" 2>/dev/null
-  kill "$SUDO_KEEPALIVE" 2>/dev/null
+  sleep 2
+  [[ "${AS_MODE:-}" == container ]] && for f in "$WORK"/as/*.pid; do
+    [[ -f "$f" ]] && docker rm -f "spike-as-$(basename "$f" .pid)" >/dev/null 2>&1
+  done
+  sudo -n chown -R "$(id -u):$(id -g)" "$WORK" 2>/dev/null
+  kill "${SUDO_KEEPALIVE:-0}" 2>/dev/null
 }
 trap cleanup EXIT
 
@@ -366,7 +438,7 @@ wait_bg() {
   for i in $(seq 1 "$2"); do kill -0 "$1" 2>/dev/null || break; sleep 1; done
   if kill -0 "$1" 2>/dev/null; then
     note "session $3 still running after $2 s — stopping its container"
-    docker stop -t 5 "$3" >/dev/null 2>&1
+    docker stop -t 5 "$3" >/dev/null 2>&1 || kill "$1" 2>/dev/null
   fi
   wait "$1"; SESSION_RC=$?
 }
@@ -420,16 +492,29 @@ if want 1; then
   if ! command -v claude >/dev/null; then
     skip "no claude on the host PATH"
   else
-    T1="$(rtag)"; mkws "$WORK/s1" "$(rtag)"; touch "$WORK/s1/go"
+    T1="$(rtag)"; mkws "$WORK/s1" "$(rtag)"
     note "tag $T1; claude $(claude --version 2>/dev/null | head -1), $(readlink -f "$(command -v claude)")"
-    # record drops the launched command to SUDO_UID; HOME/PATH are passed so it
-    # finds the user's login. -- claude: the target is stopped until the probes
-    # are attached, so the very first call is captured.
-    ( cd "$WORK/s1" && timeout "$SESSION_TIMEOUT" sudo -n env HOME="$HOME" PATH="$PATH" \
-        "$AS" record --no-server --db "$WORK/as/s1.db" -- \
-        claude -p "$(prompt_for "$T1")" --allowedTools 'Bash(sh:*)' 'Bash(echo:*)' --no-session-persistence ) \
-      </dev/null >"$WORK/as/s1.log" 2>&1
-    rc=$?; sudo -n chown -R "$(id -u):$(id -g)" "$WORK/as"
+    C1=(claude -p "$(prompt_for "$T1")" --allowedTools 'Bash(sh:*)' 'Bash(echo:*)' --no-session-persistence)
+    if [[ $AS_MODE == host ]]; then
+      # record drops the launched command to SUDO_UID; HOME/PATH are passed so
+      # it finds the user's login. -- claude: the target is stopped until the
+      # probes are attached, so the very first call is captured.
+      touch "$WORK/s1/go"
+      ( cd "$WORK/s1" && timeout "$SESSION_TIMEOUT" sudo -n env HOME="$HOME" PATH="$PATH" \
+          "$AS" record --no-server --db "$WORK/as/s1.db" -- "${C1[@]}" ) </dev/null >"$WORK/as/s1.log" 2>&1
+      rc=$?; sudo -n chown -R "$(id -u):$(id -g)" "$WORK/as"
+    else
+      # A container can't launch the host's claude: start it, attach by PID
+      # (its first request is missed; later ones carry the whole conversation),
+      # then let it past wait.sh.
+      note "container mode: attaching to a running claude (record -p), not record -- claude"
+      ( cd "$WORK/s1" && exec "${C1[@]}" ) </dev/null >"$WORK/s1.out" 2>&1 &
+      CP1=$!; sleep 1
+      rec_start rec1 record --no-server --db "$WORK/as/s1.db" -p "$CP1" --binary-path "/proc/$CP1/exe" || true
+      touch "$WORK/s1/go"
+      wait_bg "$CP1" "$SESSION_TIMEOUT" none; rc=$SESSION_RC
+      rec_stop rec1; cat "$WORK/s1.out" >>"$WORK/as/s1.log"
+    fi
     grep -aq "DONE-$T1" "$WORK/as/s1.log" && pass "claude finished under record (rc $rc)" \
       || { fail "claude did not reply DONE-$T1 under record (rc $rc):"; tail_of "$WORK/as/s1.log"; }
     if [[ -f "$WORK/as/s1.db" ]]; then
@@ -718,8 +803,8 @@ if want 7; then
   shopt -s nullglob
   for d in "$WORK"/as/*.db; do
     b="${d%.db}"
-    "$AS" report export --db "$d" -o "$b.export.json" >/dev/null 2>&1 || note "report export failed for $(basename "$d")"
-    "$AS" report prompts --db "$d" --json --limit 1000 >"$b.prompts.json" 2>/dev/null || true
+    as_report report export --db "$d" -o "$b.export.json" >/dev/null 2>&1 || note "report export failed for $(basename "$d")"
+    as_report report prompts --db "$d" --json --limit 1000 >"$b.prompts.json" 2>/dev/null || true
   done
   files=("$WORK"/as/*.db "$WORK"/as/*.db-wal "$WORK"/as/*.json "$WORK"/as/*.log)
   shopt -u nullglob
@@ -744,11 +829,11 @@ if want 7; then
 fi
 
 # ── Summary ───────────────────────────────────────────────────────────────────
-left="$(docker ps -a --format '{{.Names}}' | grep -E '^spike-s[0-9]' || true)"
+left="$(docker ps -a --format '{{.Names}}' | grep -E '^spike-(s[0-9]|as-)' || true)"
 [[ -z "$left" ]] || note "containers left behind: $left — remove with: docker rm -f $left"
 printf '\n%s━━ Result: %d passed, %d failed, %d skipped%s\n' "$B" "$PASSES" "$FAILS" "$SKIPS" "$N"
 printf '   per step:'; for r in $RESULTS; do printf ' %s' "$r"; done; printf '\n'
 printf '   decision rule (§7): steps 1-4 and 6 → %s %s %s %s %s; step 7 → %s\n' \
   "$(verdict 1)" "$(verdict 2)" "$(verdict 3)" "$(verdict 4)" "$(verdict 6)" "$(verdict 7)"
-printf '   AgentSight %s; captures in %s (sensitive: delete when done: sudo rm -rf %s)\n' "$AS_VERSION" "$WORK/as" "$WORK"
+printf '   AgentSight %s (%s mode); captures in %s (sensitive: delete when done: sudo rm -rf %s)\n' "$AS_VERSION" "$AS_MODE" "$WORK/as" "$WORK"
 [[ $FAILS -eq 0 ]]

@@ -30,4 +30,12 @@ echo "sha256 ok ($SHA)"
 
 echo "Installing to /usr/local/bin/agentsight (sudo asks for your password)…"
 sudo install -m 0755 -o root -g root "$TMP" /usr/local/bin/agentsight
-echo "Installed: $(/usr/local/bin/agentsight --version 2>&1 | head -1)"
+if v="$(/usr/local/bin/agentsight --version 2>&1)"; then
+  echo "Installed: $(head -1 <<<"$v")"
+elif grep -q GLIBC <<<"$v"; then
+  echo "Installed. This host's glibc is older than the binary needs (2.39), so it can't"
+  echo "run directly here; tests/spike/agentsight-spike.sh runs it in an Ubuntu 24.04"
+  echo "container instead. Nothing else to do."
+else
+  echo "Installed, but it does not run:" >&2; echo "$v" >&2; exit 1
+fi

@@ -299,6 +299,18 @@ binary:
 `tests/spike/install-agentsight.sh` downloads the asset, checks the sha256 and installs it
 to `/usr/local/bin`.
 
+**Host finding: the release binaries need glibc 2.39.** Every release checked (v1.0.10 to
+v1.0.36) is built on Ubuntu 24.04. They are not static, despite the single-file
+download. On the spike host (Ubuntu 22.04.5, glibc 2.35) the binary won't start. The
+script then runs the same pinned binary, bind-mounted read-only, in a privileged
+`ubuntu:24.04` container (digest-pinned, plus `libelf1t64` for the embedded probes
+and the Docker CLI for `docker://`) with `--pid=host`. This is upstream's
+`docs/docker.md` recipe without the host `/usr` and `/lib` mounts, which would bring
+the old glibc back. For Trigon this means a 22.04 host can run AgentSight only as a
+privileged container, i.e. Shape B's cost even for Shape A or C. Container mode also
+changes step 1: it attaches to an already-started `claude` rather than launching it
+under `record --`.
+
 Install it root-owned (`/usr/local/bin`), not in `~/.local/bin` as upstream's guide
 suggests: it runs under sudo, so a binary the user can write is a route to root.
 Homebrew (`eunomia-bpf/tap`) and `ghcr.io/eunomia-bpf/agentsight` also exist. The spike
