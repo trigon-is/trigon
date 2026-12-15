@@ -581,3 +581,19 @@ Please advise."
 **Context**: CONSTRUCTION — Batch 4: A/B verified, C verified via the MCP path (direct probe fix pending a re-run), D blocked on the litellm sidecar.
 
 ---
+
+## Construction — Batch 4: litellm sidecar diagnosed and fixed
+**Timestamp**: 2026-12-15
+**User Input**: "I ran the diag script, here's the output: [pasted `tests/smoke/audit-batch4-diag.sh` output; same session tails and log records as before, Claude Code 2.1.283, plus the new litellm section: `image: sha256:d025b356… created 2026-12-13T04:17:55Z user "65532:65532"`; FAIL config mode 600: litellm exited (exit 1), `PermissionError: [Errno 13] Permission denied: '/app/config.yaml'`; FAIL config mode 644: litellm exited (exit 3), `UnsafeMasterKeyError: LiteLLM proxy refused to start: no master key is set … Neither general_settings.master_key nor the LITELLM_MASTER_KEY environment variable is set`]"
+**AI Response**: Confirmed: LiteLLM's main-stable image (built 2026-12-13) runs as uid 65532 (the launcher's mktemp config is 0600) and refuses to start without a master key — every tier-2 provider is broken, with or without --audit. Reading the litellm code also found two older faults: a keyed provider's `api_key` is appended after `litellm_settings` (invalid YAML, checked with PyYAML: "mapping values are not allowed here"), and the agent receives the real upstream key as ANTHROPIC_API_KEY (`trigon-up.sh:632`). Asked how to handle them: fix all four here (recommended), only unblock gate D, or a separate branch first.
+**Context**: CONSTRUCTION — Batch 4; gate D blocked on the litellm sidecar.
+
+---
+
+## Construction — Batch 4: litellm fixed (all four), awaiting the host re-run
+**Timestamp**: 2026-12-15
+**User Input**: "Fix all four here (Recommended)" (answer to the litellm question)
+**AI Response**: `0d8255d`: the generated config holds no secret and is 0644; the upstream key is `api_key: os.environ/TRIGON_UPSTREAM_API_KEY` under `litellm_params` (the config is now written after key resolution); a random per-session `LITELLM_MASTER_KEY` (`sk-trigon-<32 hex>`) starts litellm; both reach the sidecar by environment name only (`environment: - NAME`), and the agent gets the master key instead of the upstream key (G2); a user-supplied config that others can't read is warned about; docs/providers.md documents the key flow; OpenCode wrapper comment updated (comment only). Generated configs for deepseek, ollama and ollama --air-gap parse with PyYAML as intended. New `tests/cli/litellm.bats` (6 cases: key by name under litellm_params, 0644, upstream key only in the sidecar's environment and never in a file or on the command line, agent gets the master key, a new key per launch, no key line for ollama, unreadable user config warned). `b0ef5de`: gate D also checks the agent's key prefix and that litellm accepts it on POST /v1/messages (not 401/403) and refuses a keyless request. Checks: 82/82 bats, 79 python tests, shellcheck (old SC2004 only); smoke script vs fake docker 57/57. Not verified against the real litellm image.
+**Context**: CONSTRUCTION — Batch 4; awaiting `tests/smoke/audit-batch4.sh` re-run.
+
+---

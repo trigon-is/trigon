@@ -4,7 +4,7 @@
 - **Project Type**: Brownfield
 - **Feature**: M7 — `--audit` network audit log (+ G6 egress allow-list)
 - **Start Date**: 2026-08-11T13:36:55Z
-- **Last Updated**: 2026-12-14
+- **Last Updated**: 2026-12-15
 - **Branch**: `feature/audit-inception`
 - **Current Stage**: CONSTRUCTION — completion plan, **Batch 4 (before merge)
   implemented 2026-12-14; awaiting the host smoke run, then the PR draft**
@@ -20,6 +20,13 @@ verified in a real container yet. The user runs, on the host:
 
 When it is green, draft the PR to `master` (ask before opening it); re-running
 `audit-batch3.sh` as a regression is cheap and worth doing first.
+
+**Progress (2026-12-15):** host run 1 (22/40) failed on an expired smoke
+login; run 2 (40/49) live-verified gates A and B; gate C's MCP path is
+verified from the log (direct-Chromium probe crashed on a script bug, fixed
+in `3946bfa`); gate D was blocked by the LiteLLM image (built 2026-12-13:
+uid 65532 + mandatory master key), fixed with two older litellm faults in
+`0d8255d` (see audit.md). Next: re-run `tests/smoke/audit-batch4.sh`.
 
 ### Batch 4 implementation notes (2026-12-14)
 
