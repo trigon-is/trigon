@@ -621,3 +621,13 @@ Please advise."
 **Context**: CONSTRUCTION — Batch 4; awaiting a final smoke run, then the PR draft.
 
 ---
+
+## Construction — Batch 4 host smoke run 5: 60/60 (Batch 4 live-verified)
+**Timestamp**: 2026-12-15
+**User Input**: "I ran it again, here's the output: [pasted `tests/smoke/audit-batch4.sh` run: preflight PASS; A all PASS (2 POST /v1/messages 2xx, chain 41); B all PASS; C all PASS (direct Chromium, tagged DNS, Playwright MCP navigation to www.iana.org logged, blocked udp 177, chain 118); D all PASS (session up, probe ran 10 probes, litellm reachable, sk-trigon- key, accepted (HTTP 400) / refused without key (HTTP 401), example.com unresolved, 1.1.1.1 unreachable (ENETUNREACH) and not logged, litellm:9 failed connect logged, tagged lookups libc,txt logged, no public DNS answer, summary "Zero-egress (air-gapped): verified — 4 connections, all to internal addresses; 34 DNS queries, none answered with a public address (1 forwarded, outcome not logged); 1 failed connect attempt.", chain 40); E PASS; Result: 60 passed, 0 failed, 0 skipped]
+
+It looks like everything is passing."
+**AI Response**: Batch 4 is done and live-verified. Updated aidlc-state (Batch 4 result, resume point → open the PR) and this log. Step 6: drafted the PR description to `master` (not opened): 49 commits, master is an ancestor (no rebase needed). Flagged `.claude/settings.local.json` (a local Claude Code setting committed by accident in `cc2135b`) for removal before the PR, and the two earlier non-audit commits on the branch (multi-directory mounts, Node bump) for the PR description. Asked before pushing.
+**Context**: CONSTRUCTION — Batch 4 complete; PR drafted, awaiting the user's go-ahead to push/open.
+
+---

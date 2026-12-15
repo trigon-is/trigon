@@ -33,13 +33,18 @@ var injection in the launch script.
 
 ---
 
-## Current state (as of 2026-12-14)
+## Current state (as of 2026-12-15)
 
-### Recent changes (2026-12-14) — M7 `--audit` Batch 4 implemented, awaiting host smoke
+### Recent changes (2026-12-15) — M7 `--audit` complete, live-verified; PR drafted
 
-- **▶ Next:** the user runs `./build.sh --audit-gateway` (digest pin) and
-  `tests/smoke/audit-batch4.sh` on the host; when green, draft the PR to
-  `master` (ask before opening it). RESUME POINT in `docs/audit/aidlc-state.md`.
+- **▶ Next:** push the branch and open the PR to `master` once the user says
+  so (RESUME POINT in `docs/audit/aidlc-state.md`). Batch 4 passed
+  `tests/smoke/audit-batch4.sh` 60/60 on the host.
+- Also fixed in Batch 4: the LiteLLM sidecar (its 2026-12-13 image runs as
+  uid 65532 and needs a master key; config was 0600 and keyed configs were
+  invalid YAML; the agent no longer gets the upstream key) and pinned it by
+  digest (see CLAUDE.md "Pinned images"); the Playwright MCP now runs
+  `--isolated` (a stale profile lock broke every session after the first).
 - Zero-egress under `--air-gap --audit` now means "nothing left the internal
   network" (user decision 2026-12-14): `audit_summary.py --air-gap` verifies
   that every connection and DNS answer is internal (the litellm hop is fine).

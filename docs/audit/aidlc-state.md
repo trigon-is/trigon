@@ -6,10 +6,36 @@
 - **Start Date**: 2026-08-11T13:36:55Z
 - **Last Updated**: 2026-12-15
 - **Branch**: `feature/audit-inception`
-- **Current Stage**: CONSTRUCTION — completion plan, **Batch 4 (before merge)
-  implemented 2026-12-14; awaiting the host smoke run, then the PR draft**
+- **Current Stage**: CONSTRUCTION — completion plan, **Batch 4 done and
+  live-verified (2026-12-15, host smoke `audit-batch4.sh` 60/60); PR to
+  `master` drafted, not opened**
 
-## ▶ RESUME POINT (next session) — Batch 4: host smoke run, then the PR
+## ▶ RESUME POINT (next session) — open the PR to `master`
+
+**State (2026-12-15):** all four completion-plan batches are done and
+live-verified (Batch 4: 60/60 on run 5). The PR description is drafted (in
+the session; not committed). Before opening it: the user decides on pushing
+the branch (28 Batch 4 commits unpushed at the time), and on dropping the
+accidentally committed `.claude/settings.local.json` (from `cc2135b`). Open
+items carried past the merge: the `--air-gap` + fresh settings dir welcome
+screen (roadmap M3 note), pinned-image maintenance (CLAUDE.md), the
+Playwright MCP writing `.playwright-mcp/` into the project.
+
+### Batch 4 result (2026-12-15)
+
+Five host runs of `tests/smoke/audit-batch4.sh`: 22/40 (expired smoke login),
+40/49 (A, B verified; headless probe argument bug; LiteLLM image broke the
+sidecar), 44/49 (LiteLLM fixed and pinned; MCP profile lock; air-gap onboarding
+screen), 55/57 (air-gapped outside addresses are unroutable, so unlogged — test
+expectation fixed), **60/60**. Verified live: Claude Code's model calls through
+`--audit-decrypt` (CA trusted, never refused, no secrets in the log); decrypt
+scoped to :80/:443 (:993 TLS and :22 SSH untouched); D2 refusal logged and the
+retry passed through; Chromium (direct and via the Playwright MCP) logged, its
+QUIC refused; `--air-gap --audit` summary "Zero-egress (air-gapped): verified"
+with the litellm hop, the per-session litellm key enforced, a failed internal
+connect logged and counted apart; gateway built on the pinned base.
+
+## Earlier resume point — Batch 4: host smoke run, then the PR
 
 **State (2026-12-14):** Batch 4 is implemented and committed; nothing is
 verified in a real container yet. The user runs, on the host:
@@ -442,9 +468,10 @@ location (issue 2) and support concurrent sessions. Batches in order:
   forwarding on `internal: true` networks).
 
 **Batch 4 — before merge:**
-- **Progress (2026-12-14):** implemented (zero-egress definition, digest
-  pin, D2 found unimplemented and implemented, smoke script); awaiting the
-  host run of `tests/smoke/audit-batch4.sh`. Details in the RESUME POINT.
+- **Progress (2026-12-15):** done and **live-verified** (host smoke
+  `audit-batch4.sh` 60/60). Also fixed on the way: D2, the LiteLLM sidecar
+  (new image + two older faults; pinned), the Playwright MCP profile lock.
+  PR drafted. Details in the RESUME POINT.
 - Live gates: `--audit-decrypt` doesn't break Claude Code's provider calls (Node
   CA trust); `--air-gap --audit` zero-egress; `--playwright-headless` egress
   transits the gateway.
