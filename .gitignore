@@ -19,3 +19,6 @@ __pycache__/
 *.swp
 *.swo
 .DS_Store
+
+# Personal Claude Code settings (settings.json, if added, is the shared one)
+.claude/settings.local.json
