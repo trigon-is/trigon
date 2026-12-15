@@ -301,7 +301,10 @@ to `/usr/local/bin`.
 
 **Host finding: the release binaries need glibc 2.39.** Every release checked (v1.0.10 to
 v1.0.36) is built on Ubuntu 24.04. They are not static, despite the single-file
-download. On the spike host (Ubuntu 22.04.5, glibc 2.35) the binary won't start. The
+download. On the spike host (Ubuntu 22.04.5, glibc 2.35, kernel 6.8) the main binary
+starts with only a "weak version `GLIBC_2.39`" warning. The probe binaries it unpacks
+at runtime (`sslsniff`, …) hard-require `GLIBC_2.38`, so every capture dies at
+start-up ("SSL exited during startup"). The
 script then runs the same pinned binary, bind-mounted read-only, in a privileged
 `ubuntu:24.04` container (digest-pinned, plus `libelf1t64` for the embedded probes
 and the Docker CLI for `docker://`) with `--pid=host`. This is upstream's
@@ -364,7 +367,22 @@ Read from the tagged source (`collector/src/main.rs`, `cmd_trace.rs`,
 
 ### 9.3 Results
 
-*(pending: filled in from the host run's output)*
+**Run 1 (2026-12-15): invalid, no capture.** The script took the binary's working
+`--version` (only a weak-version warning) for host mode, so every recorder's `sslsniff`
+died at start-up on glibc 2.38. All FAILs in steps 1–3, 6 and 8 are that. The "passes"
+in step 2 (attribution), 5, 6 ("nothing of the other session") and 7 were vacuous:
+empty DBs. The script now picks container mode on any GLIBC message, runs a probe
+start-up test (0b) before spending sessions, and no longer passes checks on empty
+DBs. Usable observations from run 1:
+- `docker://<name>` resolution works from the host: it found the agent at
+  `/proc/<pid>/exe`. In `claude-code-dev` (Claude Code 2.1.283) that is a **native
+  ELF**, `…/@anthropic-ai/claude-code/bin/claude.exe`, not Node. The host's older
+  Claude Code (1.0.93, nvm) is `cli.js` on Node, and AgentSight auto-discovered `node`.
+- The gateway log for the step-3 session lists `api.anthropic.com`, `example.com`,
+  `mcp-proxy.anthropic.com` and `http-intake.logs.us5.datadoghq.com`: Claude Code's own
+  telemetry and MCP proxy traffic. Step 3's comparison should expect them.
+
+**Run 2:** pending (container mode). Results go in the table below.
 
 | Step | Result | Notes |
 |---|---|---|

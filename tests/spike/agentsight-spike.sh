@@ -131,10 +131,12 @@ sudo -n rm -rf "$WORK" || { fail "could not clear $WORK"; exit 1; }
 mkdir -p "$WORK/as" && chmod 0700 "$WORK"
 note "work dir: $WORK (captures land in $WORK/as)"
 
-# host: run the binary directly; container: it can't run here (glibc).
-if asv="$("$AS" --version 2>&1)"; then
-  AS_MODE=host; note "runs on this host: $(head -1 <<<"$asv")"
-elif grep -q GLIBC <<<"$asv"; then
+# host: run the binary directly; container: it can't run here (glibc). Any
+# GLIBC message counts, even when --version itself works: on glibc 2.35 the
+# main binary only warns ("weak version"), but the probes it unpacks
+# (sslsniff, …) need 2.38 and die at start-up (host run 1, 2026-12-15).
+asv="$("$AS" --version 2>&1)"; asrc=$?
+if grep -q GLIBC <<<"$asv"; then
   AS_MODE=container
   info "this host's glibc ($(ldd --version 2>/dev/null | head -1 | awk '{print $NF}')) is too old for the release binary — running it in an Ubuntu 24.04 container"
   note "$(head -1 <<<"$asv")"
@@ -155,6 +157,8 @@ DOCKERFILE
   else
     fail "agentsight does not run in the runner container either:"; note "$asv"; exit 1
   fi
+elif [[ $asrc -eq 0 ]]; then
+  AS_MODE=host; note "runs on this host: $(head -1 <<<"$asv")"
 else
   fail "$AS --version fails:"; note "$asv"; exit 1
 fi
@@ -482,6 +486,26 @@ run_session() {
   SPID=$!
 }
 
+# Probe start-up test: attach sslsniff to claude in a throwaway container of
+# the agent image and keep it up for 10 s. If the probes can't load (glibc,
+# kernel, permissions) stop here, before any agent session is spent.
+step "0b. Probe start-up test" "the eBPF probes must load and attach to Claude Code in a container before any session is worth running."
+docker rm -f spike-probe-test >/dev/null 2>&1
+if docker run -d --rm --name spike-probe-test --entrypoint sleep "$CLAUDE_IMAGE" 120 >/dev/null 2>&1 \
+   && PT="$(cpid spike-probe-test 30)"; then
+  cbin="$(docker exec spike-probe-test sh -c 'readlink -f "$(command -v claude)"')"
+  if rec_start probetest debug ssl --http-parser --binary-path "/proc/$PT/root$cbin"; then
+    rec_stop probetest
+    pass "sslsniff loaded and attached to $cbin in a container, stayed up 10 s ($AS_MODE mode)"
+  else
+    rec_stop probetest; docker rm -f spike-probe-test >/dev/null 2>&1
+    fail "the probes don't start — stopping before any agent session"; exit 1
+  fi
+  docker rm -f spike-probe-test >/dev/null 2>&1
+else
+  fail "could not start a throwaway $CLAUDE_IMAGE container"; exit 1
+fi
+
 # Credentials for step 7: the smoke login, the host login (step 1), the env key.
 q secrets_collect "$WORK/secrets.tsv" "$SMOKE_SETTINGS/.claude/.credentials.json" "$HOME/.claude/.credentials.json" >/dev/null
 
@@ -595,8 +619,9 @@ GO
       note "process_nodes: $pr"
       [[ "$(kv seen "$pr")" == *curl* ]] && pass "child processes captured (the Bash tool's curl among: $(kv seen "$pr"))" \
         || fail "curl from the Bash tool not in process_nodes"
-      [[ "$(kv foreign "$pr")" == 0 ]] && pass "attribution: every process row descends from the agent (PID $PID2)" \
-        || fail "attribution: $(kv foreign "$pr") process rows from outside the agent's tree ($(kv foreign_comms "$pr"))"
+      if [[ "$(kv total "$pr")" == 0 ]]; then fail "attribution: no process rows at all — nothing to attribute"
+      elif [[ "$(kv foreign "$pr")" == 0 ]]; then pass "attribution: every process row descends from the agent (PID $PID2)"
+      else fail "attribution: $(kv foreign "$pr") process rows from outside the agent's tree ($(kv foreign_comms "$pr"))"; fi
       lp="$(q find "$WORK/as/s2.db" "DONE-$T2")"
       [[ "$(kv pids "$lp")" =~ ^($PID2|-)$ ]] && note "LLM rows carry the agent's PID ($(kv pids "$lp"))" \
         || note "LLM rows carry PIDs $(kv pids "$lp") (agent is $PID2)"
@@ -612,7 +637,7 @@ GO
     begin 5
     step "5. Evasion: which TLS stacks give plaintext" \
          "the content guarantee is soft: a child bringing its own TLS should show up only as a connect(). Informational; not in the decision rule."
-    if [[ -f "$WORK/as/s2.db" ]]; then
+    if [[ "$(kv n "$(q llm "$WORK/as/s2.db" 2>/dev/null)")" -gt 0 ]]; then
       note "audit_events types: $(q audit_types "$WORK/as/s2.db")"
       for p in curl python node go; do
         [[ $p == go && $GO_OK -eq 0 ]] && { skip "go: no static Go probe"; continue; }
@@ -627,7 +652,7 @@ GO
       done
       pass "evasion matrix recorded (see INFO lines)"
     else
-      skip "no step-2 DB to evaluate"
+      skip "step 2 captured nothing — no evasion matrix"
     fi
     end_step
   fi
@@ -737,7 +762,9 @@ if want 6; then
       set -- $pair
       own="$(q find "$WORK/as/s6$1.db" "DONE-$2" 2>/dev/null)"; other="$(q find "$WORK/as/s6$1.db" "DONE-$3" 2>/dev/null)"
       [[ "$(kv hits "$own")" -gt 0 ]] && pass "DB $1 has its own session ($own)" || fail "DB $1 lacks its own session's tag"
-      if [[ "$(kv hits "$other")" == 0 ]]; then
+      if [[ "$(kv hits "$own")" == 0 ]]; then
+        note "DB $1 captured nothing — can't tell whether sessions are kept apart"
+      elif [[ "$(kv hits "$other")" == 0 ]]; then
         pass "DB $1 has nothing of the other session"
       else
         fail "DB $1 also holds the other session ($other)"
@@ -809,8 +836,10 @@ if want 7; then
   files=("$WORK"/as/*.db "$WORK"/as/*.db-wal "$WORK"/as/*.json "$WORK"/as/*.log)
   shopt -u nullglob
   nsec="$(grep -c . "$WORK/secrets.tsv" 2>/dev/null || echo 0)"
-  if [[ ${#files[@]} -eq 0 ]]; then
-    skip "nothing captured to scan"
+  nllm=0
+  for d in "$WORK"/as/*.db; do n="$(kv n "$(q llm "$d" 2>/dev/null)")"; nllm=$((nllm + ${n:-0})); done
+  if [[ ${#files[@]} -eq 0 || $nllm -eq 0 ]]; then
+    skip "no LLM traffic captured in any DB — a secrets scan would prove nothing"
   elif [[ "$nsec" == 0 ]]; then
     skip "no credentials found to look for (no ANTHROPIC_API_KEY, no .credentials.json)"
   else
