@@ -217,6 +217,19 @@ Write a `litellm-config.yaml` and point Trigon at it:
 
 LiteLLM config reference: https://docs.litellm.ai/docs/proxy/configs
 
+The LiteLLM image runs as uid 65532, so the file must be readable by other
+users (`chmod o+r`; Trigon warns if it isn't). Keep keys out of it: write
+`api_key: os.environ/MY_PROVIDER_KEY` and export that variable (pass it through
+in the sidecar's environment). Don't set `general_settings.master_key`: Trigon
+starts the sidecar with a per-session `LITELLM_MASTER_KEY` and gives the agent
+that key.
+
+**How keys flow (all tier-2 providers):** the upstream provider key goes to the
+LiteLLM sidecar only, by environment (the generated config names it as
+`os.environ/TRIGON_UPSTREAM_API_KEY`, so no file holds it). The agent gets a
+random per-session master key that is valid only against that sidecar, never
+the upstream key.
+
 ---
 
 ## Provider config files

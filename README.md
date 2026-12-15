@@ -95,6 +95,10 @@ Run `./trigon-up.sh --help` for the full flag reference.
 | `--mcp NAME=URL` | — | Attach an external HTTP MCP server (repeatable). Merged into the project `.mcp.json` and restored on exit; a host-gateway route makes a server on the host reachable at `host.docker.internal`. Coexists with `--playwright`/`--playwright-headless`. See [docs/mcp.md](docs/mcp.md). |
 | `--mcp-key VALUE` | — | Bearer token for `--mcp` servers, sent as `Authorization: Bearer VALUE`. Passed via env so the secret is never written into `.mcp.json`. |
 | `--air-gap` | off | Block all outbound internet from the agent container. Requires a local provider (e.g. `--provider ollama:MODEL`); the LiteLLM sidecar retains host access for model calls. Incompatible with `--mcp` (host access is blocked). |
+| `--audit` | off | Send agent egress through an enforced audit gateway the agent can't bypass: every outbound TCP connection is logged by destination and every DNS query by name to `~/.local/state/trigon/audit/<project>/` (hash-chained, outside the project); UDP (incl. QUIC), ICMP and IPv6 are refused. Destination-only depth by default. Opt-in; incompatible with `--playwright` and `--root`, and refused when run as root. See [Network audit log](#network-audit-log) |
+| `--audit-decrypt` | off | Additionally MITM-decrypt flows whose TLS client trusts the injected session CA (honest flows) for method/path/status. Not an anti-exfil control. Requires `--audit` |
+| `--audit-decrypt-fail-closed` | off | On decrypt refusal (cert pinning), keep refusing that host instead of passing its later connections through opaque (default). Every refusal is logged either way. Requires `--audit-decrypt` |
+| `--audit-allow-degraded` | off | Fail-open: launch even if the audit gateway is unhealthy (default is fail-closed). Requires `--audit` |
 | `--allow-unsafe-mount` | off | Override the mount deny-list and mount a sensitive path (`/`, `$HOME`, `/etc`, `~/.ssh`, …) anyway. See [Security defaults](#security-defaults) |
 | `--allow-metadata` | off | Proceed with `--playwright` even when the cloud metadata service (`169.254.169.254`) is reachable from the host |
 | `--prompt-file PATH` | — | Non-interactive: pass prompt content, run, and exit on completion |
@@ -103,7 +107,7 @@ Run `./trigon-up.sh --help` for the full flag reference.
 | `--dry-run` | off | Resolve the provider, assemble compose files and env, print the command that would run, then exit — no container is started. Handy for debugging and used by the test suite |
 | `-h`, `--help` | — | Show usage and exit |
 
-Multiple project directories can be passed as positional arguments (up to 5). The first mounts to `/app`, subsequent ones to `/app_2`…`/app_5`.
+Multiple project directories can be passed as positional arguments (up to 32). The first mounts to `/app`, subsequent ones to `/app_2`, `/app_3`, … in order. Only the directories given are mounted.
 
 ---
 
@@ -201,6 +205,91 @@ Trigon treats the container as untrusted (see [docs/threat-model.md](docs/threat
 
 No Docker socket is ever mounted, and there is no `privileged` mode.
 
+---
+
+## Network audit log
+
+`--audit` records **where the agent's traffic went** — a complete, tamper-resistant
+egress log for a container session. It is opt-in and changes nothing for runs that
+don't request it.
+
+```bash
+# Log every outbound destination (SNI/host + bytes), no decryption:
+./trigon-up.sh ~/my-project --audit
+
+# Also capture method/path/status for honest (CA-accepting) flows:
+./trigon-up.sh ~/my-project --audit --audit-decrypt
+```
+
+Two independent guarantees:
+
+- **Completeness (enforced, unbypassable).** The agent shares the audit
+  gateway's network namespace, so the gateway's rules decide what leaves, even if
+  the agent ignores proxy settings or is actively hostile:
+  - every outbound **TCP** connection, on any port, is redirected to a mitmproxy
+    sidecar and logged by destination;
+  - **UDP** (including QUIC/HTTP-3), **ICMP**, **IPv6** and every other protocol
+    are refused, and the refused packets are counted in the log. REJECT rather
+    than DROP, so clients fall back to TCP at once (Chromium's QUIC does);
+    UDP tools such as VPNs, NTP clients, mosh or `nmap -sU` stop working;
+  - every **DNS** query (UDP or TCP port 53, to any resolver, including
+    Docker's built-in one) is answered by the gateway and logged by name, type
+    and answer. Query names can carry data, so the summary lists every one. A
+    query aimed at an outside resolver (`dig @1.1.1.1`) is answered by the
+    gateway too and never reaches that resolver. DNS-over-HTTPS/TLS is ordinary
+    TCP: logged by destination (e.g. `dns.google:443`), names not visible.
+
+  `NET_ADMIN` is scoped to the sidecar only; the agent keeps `cap_drop: ALL`.
+- **Depth (opt-in, cooperative).** `--audit-decrypt` MITM-decrypts flows whose TLS
+  client trusts the injected session CA — i.e. *honest* flows — for path/header/
+  status detail (secrets and bodies are never written). A pinned or hostile flow
+  can't be decrypted, but is **still logged by destination**, so completeness holds:
+  the refused handshake is logged, and that host:port is passed through opaque
+  from then on (the client's first connection fails; a retry works), unless
+  `--audit-decrypt-fail-closed` is set.
+  `--audit-decrypt` is therefore **not** an anti-exfil control — only completeness
+  (with `--air-gap`, or the future egress allow-list) is.
+
+Output lands **outside the project**, in
+`${XDG_STATE_HOME:-~/.local/state}/trigon/audit/<project>/` (set `TRIGON_AUDIT_DIR`
+to move the root). It holds a JSON Lines log plus a human-readable summary
+(hash-chain status, unique destinations, byte totals, decrypted-vs-metadata
+counts, DNS query names, packets refused by protocol). During the session the sidecar writes the log where the agent cannot
+reach it. Afterwards it sits in a directory on the mount deny-list (directory
+0700, files 0444), so no later session's agent can mount it either.
+
+Every record carries the sha256 of the line before it, and at session end Trigon
+prints the chain's **head hash**. Keep that hash somewhere outside the audit
+directory; you can then check later that the log is unchanged:
+
+```bash
+python3 lib/audit_summary.py --verify ~/.local/state/trigon/audit/<project>/session-….jsonl <head>
+```
+
+The chain alone catches edits, deletions and reordering. Lines cut off the end,
+or a log rewritten wholesale, are caught only against the recorded head. The
+chain is tamper-evident, not a signature (see
+[design §5.4](docs/audit-design.md)).
+
+`--audit` fails closed if the gateway can't start (`--audit-allow-degraded` opts
+into fail-open). It refuses to combine with `--playwright` (host networking is
+unobservable) or `--root`, and refuses to run as the root user: the gateway
+exempts uid 0 from interception, so a root agent would go unlogged.
+`--air-gap --audit` produces a zero-egress proof: the summary states
+"Zero-egress (air-gapped): verified" when every connection (e.g. to the litellm
+sidecar) went to an internal address and no DNS query was answered with a
+public one, and lists whatever broke that otherwise.
+
+Design and rationale: **[docs/audit-design.md](docs/audit-design.md)** and the
+conceptual primer **[docs/audit-concepts.md](docs/audit-concepts.md)**.
+
+The gateway runs a purpose-built image (mitmproxy + iptables) — build it once with
+`./build.sh --audit-gateway`; `--audit` fails closed if it is missing.
+
+> **Status:** shipped behind `--dry-run`-tested wiring; the enforced-routing and
+> decrypt paths are undergoing live-container verification, consistent with the
+> other runtime-hardening controls.
+
 ## Settings persistence
 
 Each named container (`--name`) gets its own settings directory on the host at `~/.trigon-settings-<name>`. It holds Claude Code's OAuth token, conversation history, and configuration, and persists across container runs — which is what makes login a one-time step per name.
@@ -220,7 +309,7 @@ Trigon is **pre-release (v0.x)**. The core `claude-code + anthropic + dev/securi
 | M4 | Data mode (LaTeX) | ⏸ Deferred |
 | M5 | OpenCode agent | ✅ Basic (further testing in progress) |
 | M6 | Publication prep (docs, CI, benchmarks) | 🔲 In progress |
-| M7 | Network audit log (`--audit`) | 🔲 Planned |
+| M7 | Network audit log (`--audit`) | 🔶 Implemented (live-container verification pending) |
 
 Full detail and gate conditions: [docs/v1_milestones_roadmap.md](docs/v1_milestones_roadmap.md).
 
@@ -266,8 +355,9 @@ trigon/
 │   ├── security.yml              # security mode fragment
 │   ├── litellm.yml               # LiteLLM sidecar reference template
 │   ├── mcp-config-template.json  # Playwright MCP (host Chrome)
-│   └── mcp-config-headless.json  # Playwright MCP (in-container Chromium)
-│   # litellm / playwright / air-gap fragments are generated at runtime
+│   ├── mcp-config-headless.json  # Playwright MCP (in-container Chromium)
+│   └── audit/                    # --audit gateway assets (entrypoint + mitmproxy addon)
+│   # litellm / playwright / air-gap / audit fragments are generated at runtime
 │
 └── docs/
     ├── providers.md

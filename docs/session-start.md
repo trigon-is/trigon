@@ -33,7 +33,183 @@ var injection in the launch script.
 
 ---
 
-## Current state (as of 2026-07-06)
+## Current state (as of 2026-12-15)
+
+### Recent changes (2026-12-15) — M7 `--audit` complete, live-verified; PR drafted
+
+- **▶ Next:** push the branch and open the PR to `master` once the user says
+  so (RESUME POINT in `docs/audit/aidlc-state.md`). Batch 4 passed
+  `tests/smoke/audit-batch4.sh` 60/60 on the host.
+- Also fixed in Batch 4: the LiteLLM sidecar (its 2026-12-13 image runs as
+  uid 65532 and needs a master key; config was 0600 and keyed configs were
+  invalid YAML; the agent no longer gets the upstream key) and pinned it by
+  digest (see CLAUDE.md "Pinned images"); the Playwright MCP now runs
+  `--isolated` (a stale profile lock broke every session after the first).
+- Zero-egress under `--air-gap --audit` now means "nothing left the internal
+  network" (user decision 2026-12-14): `audit_summary.py --air-gap` verifies
+  that every connection and DNS answer is internal (the litellm hop is fine).
+- D2 implemented: under `--audit-decrypt` a client refusing the CA used to
+  leave no record and never recover; now the refusal is logged and that
+  host:port passes through (or keeps failing with `--audit-decrypt-fail-closed`).
+- `MITMPROXY_BASE` pinned by digest (mitmproxy 11.1.3 multi-arch index).
+
+### Earlier (2026-11-17) — M7 `--audit` Batch 3 done, live-verified
+
+- Batch 4 was next (before merge). Read the RESUME POINT at
+  the top of `docs/audit/aidlc-state.md`. Batch 3 passed
+  `tests/smoke/audit-batch3.sh` 40/40 (after one UDP fix) and the Batch 2
+  regression; no `--air-gap` DNS leak on Docker 29.2.1.
+- Batch 3: agent udp/tcp :53 to any address is REDIRECTed (nat insert ahead
+  of Docker's `DOCKER_OUTPUT`) to a mitmproxy dns-mode listener on
+  127.0.0.1:5353, which resolves via Docker's resolver itself; one chained
+  `type: "dns"` record per query; the udp/53 ACCEPT is gone and agent packets
+  to 127.0.0.11 are rejected (`blocked: dns`); the healthcheck
+  (`compose/audit/healthcheck.py`) needs the addon to answer a sentinel TXT
+  query, so DNS is never unaudited (fail closed); the summary counts DNS
+  apart and lists every query name. The smoke script also checks whether
+  `--air-gap` leaks DNS (internal-network forwarding): report only, ask
+  before changing plain `--air-gap`.
+
+### Earlier (2026-11-17) — M7 `--audit` Batch 2 done, live-verified
+
+- Batch 2 passed the host smoke test `tests/smoke/audit-batch2.sh` 30/30 on
+  2026-11-17.
+- Batch 2: every agent TCP connection is redirected to mitmproxy whatever the
+  port; UDP (incl. QUIC), ICMP and other protocols are REJECTed for the agent
+  (udp/53 still allowed); IPv6 off via compose sysctls on `audit-gw` +
+  ip6tables reject; `route_localnet` moved to sysctls; a `type: "blocked"`
+  record with the REJECT counters ends each log; decrypt mode intercepts only
+  :80/:443. `--help`/README/design say exactly that, DNS gap included.
+
+### Earlier (2026-10-31 / 11-01) — M7 `--audit` Batch 1 done, live-verified
+
+- Batch 1 passed the host smoke test `tests/smoke/audit-batch1.sh` 18/18
+  on 2026-11-01 (needs Docker; one-time login into `~/.trigon-settings-smoke`).
+- Three commits on `feature/audit-inception`:
+  1a. `--audit` is refused with `--root` and when the host uid is 0, because the
+      gateway exempts uid 0 from interception.
+  1b. Every compose call now carries `-p trigon-<name>-<6 hex>`, and
+      `compose down` runs at exit. Finalize moved into `cleanup`, which fixes
+      log loss on a non-zero session exit.
+  1c. D7: logs go to `${XDG_STATE_HOME:-~/.local/state}/trigon/audit/<project>/`
+      (`TRIGON_AUDIT_DIR` overrides the root), which is on the G1 deny-list,
+      ancestors included. Dir is 0700, files 0444. Schema v2 adds a sha256
+      hash chain; the head is printed at session end, and
+      `lib/audit_summary.py --verify LOG [HEAD]` re-checks a log
+      (design §5.4 states what the chain does and doesn't prove).
+
+### Ideas from the thesis (2026-11-03) — not planned work, for after the audit batches
+
+- **Tool-call logging.** The thesis's LA1 pilot (`/app_2/pilot/RESULTS_2026-11-02.md`) finds that
+  the room for a covert channel is in tool-call *arguments* (queries, file contents), which a
+  destination-only log can't see. The model's tool calls travel in the provider response body;
+  `--audit-decrypt` could read them but deliberately logs no bodies. Idea: log the parsed tool
+  calls (name + arguments) from provider traffic only, in the same hash-chained log the agent
+  can't reach. Needs a secrets/privacy design first.
+- **Server-side tools bypass the egress log.** Claude Code's WebSearch appears to run on
+  Anthropic's servers (verify), so its queries show up only as traffic to the provider.
+- **Transcripts and hooks are agent-writable.** Claude Code transcripts (`/settings/.claude/projects/`)
+  and hook config sit in the persistent settings dir the agent can modify, so neither is
+  tamper-evident today.
+- **AgentSight integration (2026-11-04)** — eBPF observer (MIT, `eunomia-bpf/agentsight`) that
+  reads LLM traffic as plaintext at the TLS library and logs file/exec effects. It observes only
+  (no containment), so it complements the gateway. Hypothesis: Trigon finishes the enforced
+  gateway (Batches 2–4, G6) and delegates content and local-effects observation to AgentSight
+  instead of building tool-call logging. Not decided; needs the host spike. Analysis + spike plan:
+  `docs/internal/agentsight-feasibility.md`.
+  **Long-term goal (adopted 2026-11-04, not scheduled):** containment + observability together:
+  agent in a microVM (Kata/Firecracker), AgentSight inside the guest kernel (root only in the
+  guest), events streamed out over vsock to the host's hash-chained log, gateway outside the VM.
+  Would become a `--runtime runc|gvisor|kata` axis. See §6a of the feasibility doc.
+- **`--mode lean`** (Lean 4 + mathlib + lean-lsp-mcp baked in). The manual route via `/settings`
+  is in `/app_2/lean_trigon_setup.md`.
+
+
+### Recent changes (2026-10-05) — M7 `--audit` completion plan agreed
+
+- *(Batch 1 done 2026-11-01.)* The plan lives in `docs/audit/aidlc-state.md`
+  ("COMPLETION PLAN"). Four batches: (1) `--audit`+`--root` guard (new hole:
+  a root agent bypasses the redirect), per-session compose project name
+  (concurrency), log moved to `~/.local/state/trigon/audit/<project>/` with a
+  hash chain (issue 2, D7); (2) all-TCP redirect + REJECT everything else
+  (UDP/QUIC/ICMP) + IPv6 off; (3) DNS logging (currently an unlogged channel);
+  (4) live gates, digest pin, bats + shellcheck, PR.
+- Decisions approved: log location (D7); blocking UDP/QUIC under `--audit`
+  (Claude Code/OpenCode are TCP-only; Chromium falls back to TCP).
+
+### Recent changes (2026-09-30) — M7 `--audit` empty-log bug fixed
+
+- **Open issue 1 (log records nothing) is fixed and live-verified** (committed
+  on `feature/audit-inception`): the addon never logged passed-through
+  connections; iptables was fine. Details, caveats and two newly found gaps
+  (ports other than 80/443 + UDP/IPv6 unlogged; concurrent `--audit` sessions
+  share one gateway) are in `docs/audit/aidlc-state.md`.
+- **Still open:** issue 2 (log lands in the agent-accessible `audit-log/`), the
+  remaining M7 gates, digest pin, bats + shellcheck, PR.
+
+### Recent changes (2026-08-15) — M7 `--audit` implemented (Construction complete)
+
+- **The full-ceremony AI-DLC cycle for `--audit` ran to Construction.** All four
+  gates approved (Requirements → Workflow Planning → Application Design → start
+  Construction). `--audit` is **code-complete and host-verified** (bash -n,
+  dry-run for every flag/guard/combo, 26 python tests incl. PBT green).
+- **Design deliverable:** `docs/audit-design.md`. Plans + decisions D1–D6 in
+  `docs/audit/inception/plans/`. Resume point + remaining work: **`docs/audit/aidlc-state.md`**.
+- **Mechanism chosen (D1-A):** the agent shares the audit gateway's netns
+  (`network_mode: "service:audit-gw"`); uid-owner iptables REDIRECT in the sidecar
+  captures all agent egress while the agent keeps `cap_drop: ALL` — resolves the
+  route-pinning crux without granting the agent NET_ADMIN.
+- **Files:** `trigon-up.sh` (flags/guards/fragment/finalize/help),
+  `compose/audit/{entrypoint.sh,audit_addon.py}`, `lib/audit_summary.py`,
+  `tests/cli/audit.bats`, `tests/test_audit_summary.py`, README, `.gitignore`.
+- **Live-tested 2026-08-15 (user has Docker); committed on `feature/audit-inception`.**
+  Two live fixes landed: (#1) built a custom gateway image `trigon-audit-gw`
+  (mitmproxy + iptables; stock image lacked iptables → exit 127); (#2) added
+  `DAC_OVERRIDE` to the sidecar caps (cap_drop ALL had blocked root writing the
+  host-owned log mount). Gateway now reaches Healthy and a full session runs.
+- **TWO OPEN ISSUES (both resolved since: issue 1 on 2026-09-30, issue 2 by D7
+  on 2026-10-31) (see `docs/audit/aidlc-state.md` OPEN ISSUES):**
+  1. **Log records nothing** though egress worked — traffic is bypassing the
+     interception. Prime suspects: iptables `nft`-vs-`legacy` backend mismatch
+     (rules inert), or the addon emitting in `tcp_end` instead of `tls_clienthello`
+     for passed-through flows. Debug with live `docker logs compose-audit-gw-1`.
+  2. **Log lands in the agent-accessible project `audit-log/`** (copied there at
+     session end) — a later agent session could tamper. Move the final artifact
+     outside agent-mounted paths (not `~/.trigon-settings-*` either). Design TBD.
+- Also pending (done in Batch 4, 2026-12-14): digest-pin `MITMPROXY_BASE`, run `bats`+shellcheck, then PR.
+
+### Recent changes (2026-08-12) — M7 `--audit` AI-DLC cycle in progress
+
+- **A full-ceremony AI-DLC cycle for the `--audit` feature is underway** on branch
+  `feature/audit-inception` (uncommitted). All artifacts live under **`docs/audit/`**
+  (not the default `aidlc-docs/`). To resume, read in this order:
+  1. `docs/audit/aidlc-state.md` — **the resume point** (state, next action, locked decisions)
+  2. `docs/audit/audit.md` — full timestamped audit trail of the cycle
+  3. `docs/audit/inception/requirements/requirements.md` — the agreed requirements
+  4. `docs/audit/inception/reverse-engineering/` — scoped RE artifacts
+- **Where it's paused:** Inception → Requirements Analysis is complete; waiting at
+  the **requirements approval gate**. Next: on approval, run **Workflow Planning**.
+  Scope is **full implementation** (through Construction), producing `docs/audit-design.md`
+  then code in `trigon-up.sh` + tests.
+- **Key locked decisions:** enforced (unbypassable) gateway reusing the `--air-gap`
+  internal-network topology; **destination-only logging by default** with an
+  `--audit-decrypt` opt-in; completeness is a hard guarantee but decryption is
+  cooperative/soft (do not call `--audit-decrypt` unbypassable); refuse `--audit`
+  + `--playwright`; opt-in only; G6 allow-list enforcement deferred. VibePod
+  verified as a cooperative + always-decrypt dev tool → Trigon is the inverse
+  (enforced + destination-only = compliance artifact).
+
+### Recent changes (2026-08-11)
+
+- **Security-hardening branch concluded (parked).** The four quick-win controls
+  (G1 mount deny-list, G7 runtime hardening + resource limits, G3 metadata guard)
+  are merged to `master` (PR #3, `17b0b23`). **Still outstanding — deliberately
+  parked** (no Docker in dev sessions): live-container verification of a real
+  `--playwright-headless` run under `no-new-privileges`/`cap_drop: ALL`, and a
+  `--root` run confirming `apt-get` works with the restored cap set. Remaining
+  threat-model gaps (G4, G5, G8, G9, and `:ro` project mounts) stay proposed.
+- **Focus shifted to M7 — the `--audit` network audit log** (with its G6 egress
+  allow-list sibling). Entering an AI-DLC inception cycle for this feature.
 
 ### Recent changes (2026-07-06)
 
@@ -136,7 +312,8 @@ container varies per session — check the volume list).
 - `ANTHROPIC_MODEL` only injected when user explicitly specifies a model (avoids
   overriding Claude Code's default for `--provider anthropic`)
 - Litellm-proxy gets a dummy `ANTHROPIC_API_KEY=sk-litellm-passthrough` so Claude
-  Code's auth check passes against the local sidecar
+  Code's auth check passes against the local sidecar *(superseded 2026-12-15: the
+  agent gets a per-session `LITELLM_MASTER_KEY`; the upstream key stays in the sidecar)*
 - `--security` flag still works as a backward-compat alias for `--mode security`
 - Playwright: now a dynamically generated compose fragment with `network_mode: host`
   (replaces the old sed hack on compose.yml); incompatible with litellm (detected + errored)
@@ -225,7 +402,7 @@ Current status summary:
 | M4 | Data mode (LaTeX) | ⏸ Deferred |
 | M5 | OpenCode agent | ✅ Done (basic launch confirmed 2026-06-10, further testing indicated) |
 | M6 | Publication prep | 🔶 In progress (hygiene + docs + CI done; benchmarks + `v0.1.0` tag remain) |
-| M7 | Network audit log (`--audit`) | 🔲 Planned |
+| M7 | Network audit log (`--audit`) | 🔶 Implemented 2026-08-15 (live-container verification parked) |
 
 ---
 

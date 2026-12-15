@@ -6,6 +6,13 @@ PROVIDERS_DIR="${SCRIPT_DIR}/providers"
 COMPOSE_DIR="${SCRIPT_DIR}/compose"
 LIB_DIR="${SCRIPT_DIR}/lib"
 
+# LiteLLM sidecar image, pinned by digest (threat-model G9): `main-stable` is a
+# moving tag, and its 2026-12-13 rebuild (uid 65532, mandatory master key)
+# broke every tier-2 provider without warning. This is the multi-arch index of
+# that build (upstream revision 029fbcb9). Override: TRIGON_LITELLM_IMAGE.
+# To bump: see "Pinned images" in CLAUDE.md.
+LITELLM_IMAGE_DEFAULT="ghcr.io/berriai/litellm:main-stable@sha256:81d3e9bd0f7f2009b8da0fcf2c047f8b83b1dabbd040e62db613cb43ea597bed"
+
 # Portable mktemp with a .yml suffix: BSD mktemp (macOS) only randomizes a
 # trailing XXXXXX, unlike GNU mktemp's --suffix flag.
 mktemp_yml() {
@@ -14,6 +21,25 @@ mktemp_yml() {
   mv "$f" "$f.yml"
   echo "$f.yml"
 }
+
+# Symlink-resolves a path that may not exist yet: the deepest existing ancestor
+# goes through pwd -P and the missing remainder is appended unchanged.
+resolve_path() {
+  local p="$1" rest=""
+  [[ "$p" != /* ]] && p="$PWD/$p"
+  while [[ ! -d "$p" ]]; do
+    rest="/$(basename "$p")$rest"
+    p="$(dirname "$p")"
+  done
+  echo "$(cd "$p" && pwd -P)$rest" | sed 's#^//#/#'
+}
+
+# ── Audit log root (decision D7) ──────────────────────────────────────────────
+# Finished --audit logs live here, one subdirectory per project — outside every
+# path the agent can mount (it is on the deny-list below), so no later session
+# can rewrite a past session's trail. Resolved up front because the deny-list
+# applies to every launch, audited or not.
+AUDIT_ROOT="$(resolve_path "${TRIGON_AUDIT_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/trigon/audit}")"
 
 # ── Mount deny-list (docs/threat-model.md G1) ─────────────────────────────────
 # Prints why a path must not be bind-mounted and returns 0, or returns 1 if the
@@ -39,6 +65,12 @@ mount_denied_reason() {
     done
     [[ "$p" == "$home"/.trigon-settings* ]] && { echo "a Trigon settings directory (holds OAuth tokens)"; return 0; }
   fi
+
+  # The audit log root, anything under it, and any directory containing it
+  # (e.g. ~/.local): an agent that can reach past logs can rewrite them.
+  if [[ "$p" == "$AUDIT_ROOT" || "$p" == "$AUDIT_ROOT"/* || "$AUDIT_ROOT" == "$p"/* ]]; then
+    echo "the Trigon audit log directory $AUDIT_ROOT (or a parent of it)"; return 0
+  fi
   return 1
 }
 
@@ -47,8 +79,8 @@ usage() {
 Usage: trigon-up.sh [PROJECT_PATH ...] [FLAGS]
 
 Project paths:
-  One or more directories to mount. First → /app, subsequent → /app_2 ... /app_5.
-  Defaults to the current directory. Maximum 5.
+  One or more directories to mount. First → /app, subsequent → /app_2, /app_3, ...
+  Defaults to the current directory. Maximum 32.
 
 Provider:
   --provider NAME       anthropic (default), deepseek[:MODEL], openrouter/MODEL,
@@ -89,6 +121,38 @@ Network / browser:
   --air-gap             Block outbound internet from the agent container
                         (requires a local provider, e.g. --provider ollama:MODEL)
 
+Audit (network egress log):
+  --audit               Send the agent's egress through an enforced audit gateway
+                        (mitmproxy sidecar) that the agent cannot bypass, even
+                        if hostile. Every outbound TCP connection, on any port,
+                        is logged by destination; UDP (incl. QUIC), ICMP, IPv6
+                        and other protocols are refused and counted. Every DNS
+                        query, to any resolver, is answered by the gateway and
+                        logged by name. Log:
+                        ${XDG_STATE_HOME:-~/.local/state}/trigon/audit/<project>/
+                        (root overridable via TRIGON_AUDIT_DIR) — outside every
+                        agent mount. Records are hash-chained; the chain head is
+                        printed at session end (keep it to detect later edits).
+                        Destination-only depth by default (no decryption).
+                        Opt-in; incompatible with --playwright (host netns) and
+                        --root, and refused when run as root (uid 0 is exempt
+                        from interception).
+  --audit-decrypt       Additionally MITM-decrypt flows whose TLS client trusts
+                        the injected session CA (honest flows) to capture method/
+                        path/status (redacted). Not an anti-exfil control — a
+                        client that refuses the CA (pinned/hostile) is logged by
+                        destination; that host:port is passed through opaque from
+                        then on, so a retry works. Requires --audit.
+  --audit-decrypt-fail-closed
+                        On decrypt refusal (cert pinning), keep refusing that
+                        host (each attempt logged) instead of passing it through
+                        opaque (default is pass-through-SNI, which keeps the
+                        agent working). Requires --audit-decrypt.
+  --audit-allow-degraded
+                        Fail-open: launch even if the audit gateway is unhealthy
+                        (default is fail-closed — no unaudited launch). Requires
+                        --audit.
+
 API / billing:
   --api                 Inject API key for the selected provider (env var from
                         provider YAML, falling back to ~/.{provider}_api_key)
@@ -99,7 +163,8 @@ Pipeline:
 
 Safety (see docs/threat-model.md):
   --allow-unsafe-mount  Override the mount deny-list (/, $HOME, /etc, credential
-                        directories like ~/.ssh, ...) and mount anyway (G1)
+                        directories like ~/.ssh, the audit log directory, ...)
+                        and mount anyway (G1)
   --allow-metadata      Proceed with --playwright even when the cloud metadata
                         service (169.254.169.254) is reachable from this host (G3)
 
@@ -125,8 +190,9 @@ for arg in "$@"; do
 done
 
 [[ ${#PROJECT_PATHS[@]} -eq 0 ]] && PROJECT_PATHS+=("$(pwd)")
-if [[ ${#PROJECT_PATHS[@]} -gt 5 ]]; then
-  echo "Error: Maximum 5 project directories supported" >&2; exit 1
+MAX_PROJECT_PATHS=32
+if [[ ${#PROJECT_PATHS[@]} -gt $MAX_PROJECT_PATHS ]]; then
+  echo "Error: Maximum $MAX_PROJECT_PATHS project directories supported" >&2; exit 1
 fi
 
 for i in "${!PROJECT_PATHS[@]}"; do
@@ -134,9 +200,9 @@ for i in "${!PROJECT_PATHS[@]}"; do
   [[ ! -d "$path" ]] && { echo "Error: Directory not found: $path" >&2; exit 1; }
   # -P resolves symlinks so the mount deny-list below sees the real target.
   abs="$(cd "$path" && pwd -P)"
+  [[ "$abs" == *$'\n'* ]] && { echo "Error: project path contains a newline: $path" >&2; exit 1; }
   PROJECT_PATHS[$i]="$abs"
   [[ $i -eq 0 ]] && export PROJECT_ROOT="$abs"
-  export "PROJECT_ROOT_$((i+1))"="$abs"
 done
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
@@ -157,6 +223,10 @@ MCP_KEY=""
 DRY_RUN=0
 ALLOW_UNSAFE_MOUNT=0
 ALLOW_METADATA=0
+AUDIT=0
+AUDIT_DECRYPT=0
+AUDIT_DECRYPT_FAIL_CLOSED=0
+AUDIT_ALLOW_DEGRADED=0
 
 # ── Flag parsing ──────────────────────────────────────────────────────────────
 i=0
@@ -201,6 +271,10 @@ while [[ $i -lt ${#FLAGS[@]} ]]; do
       MCP_KEY="${FLAGS[$i]}" ;;
     --api)         USE_API_KEY=1 ;;
     --air-gap)    AIR_GAP=1 ;;
+    --audit)                      AUDIT=1 ;;
+    --audit-decrypt)              AUDIT_DECRYPT=1 ;;
+    --audit-decrypt-fail-closed)  AUDIT_DECRYPT_FAIL_CLOSED=1 ;;
+    --audit-allow-degraded)       AUDIT_ALLOW_DEGRADED=1 ;;
     --allow-unsafe-mount) ALLOW_UNSAFE_MOUNT=1 ;;
     --allow-metadata)     ALLOW_METADATA=1 ;;
     --dry-run)    DRY_RUN=1 ;;
@@ -237,6 +311,19 @@ esac
 
 # ── Default container name ────────────────────────────────────────────────────
 [[ -z "$NAME" ]] && NAME="trigon-${AGENT}"
+
+# ── Compose project (one per launch) ──────────────────────────────────────────
+# Without -p, compose names the project after the compose files' directory
+# ("compose"), so every session shares one project: networks, the litellm
+# sidecar and the audit gateway (compose-audit-gw-1) collide across concurrent
+# runs, and one session's teardown can stop another's gateway. A per-launch
+# project isolates them; the random suffix keeps two launches with the same
+# --name apart. Compose allows [a-z0-9_-], starting with a letter or digit.
+_proj_slug="$(printf '%s' "$NAME" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')"
+_proj_slug="${_proj_slug#trigon-}"
+_proj_slug="${_proj_slug:0:40}"
+_proj_rand="$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+COMPOSE_PROJECT="trigon-${_proj_slug:+${_proj_slug}-}${_proj_rand}"
 
 # ── Provider flag parsing ─────────────────────────────────────────────────────
 # Slash-prefix forms: openrouter/org/model  bedrock/model  openai/model
@@ -348,8 +435,24 @@ fi
 # project root, so we can restore/remove it on exit instead of leaving litter.
 TEMP_FILES=()
 MCP_CONFIG_WRITTEN=""
+AUDIT_WORK_DIR=""   # sidecar-only audit log dir (--audit); removed after finalize
+SESSION_LAUNCHED=0  # set by run_compose once a real (non-dry-run) session starts
+CLEANED_UP=0
+# shellcheck disable=SC2329  # invoked via the EXIT trap
 cleanup() {
+  [[ $CLEANED_UP -eq 1 ]] && return
+  CLEANED_UP=1
+  if [[ $SESSION_LAUNCHED -eq 1 ]]; then
+    # Export the audit log before anything below deletes the work dir — also
+    # when the session exited non-zero or the launcher was interrupted.
+    [[ $AUDIT -eq 1 ]] && audit_finalize
+    # Tear down this session's project (sidecars + per-session networks) so
+    # they don't pile up. Needs the generated fragments, so runs before they
+    # are removed.
+    "${COMPOSE_CMD[@]}" "${COMPOSE_FILES[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+  fi
   for f in "${TEMP_FILES[@]:-}"; do [[ -f "${f:-}" ]] && rm -f "$f"; done
+  [[ -n "$AUDIT_WORK_DIR" && -d "$AUDIT_WORK_DIR" ]] && rm -rf "$AUDIT_WORK_DIR"
   if [[ -n "$MCP_CONFIG_WRITTEN" ]]; then
     if [[ -f "${MCP_CONFIG_WRITTEN}.backup" ]]; then
       mv "${MCP_CONFIG_WRITTEN}.backup" "$MCP_CONFIG_WRITTEN"
@@ -358,7 +461,34 @@ cleanup() {
     fi
   fi
 }
-trap cleanup EXIT INT TERM
+# INT/TERM exit (and so run cleanup once, via EXIT) instead of resuming the
+# script after cleanup has already removed the fragments.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ── Extra project mounts ──────────────────────────────────────────────────────
+# base.yml mounts only the first path (/app). Paths 2..N get /app_2../app_N from a
+# generated fragment, so there are exactly as many mounts as paths — no empty
+# placeholder mounts. Sources are YAML single-quoted ('' escapes ') and $ is
+# doubled because compose interpolates $ in values.
+if [[ ${#PROJECT_PATHS[@]} -gt 1 ]]; then
+  MOUNTS_COMPOSE="$(mktemp_yml)"
+  TEMP_FILES+=("$MOUNTS_COMPOSE")
+  {
+    echo "services:"
+    echo "  ${SERVICE_NAME}:"
+    echo "    volumes:"
+    for ((i = 1; i < ${#PROJECT_PATHS[@]}; i++)); do
+      src="${PROJECT_PATHS[$i]//\'/\'\'}"
+      src="${src//\$/\$\$}"
+      echo "      - type: bind"
+      echo "        source: '${src}'"
+      echo "        target: /app_$((i+1))"
+    done
+  } > "$MOUNTS_COMPOSE"
+  COMPOSE_FILES+=("-f" "$MOUNTS_COMPOSE")
+fi
 
 # ── --root: restore baseline capabilities (threat model G7) ───────────────────
 # base.yml drops ALL capabilities. The non-root default user needs none of them
@@ -392,28 +522,31 @@ if [[ "$PROVIDER_TYPE" == "litellm-proxy" ]]; then
     exit 1
   fi
 
-  # Build LiteLLM config YAML (unless user supplied their own)
+  # The LiteLLM image runs as uid 65532 (since its 2026-12-13 build), so the
+  # config must be readable by others: it never holds a secret. The generated
+  # one is written after API key resolution (write_litellm_config, below).
   if [[ -n "$LITELLM_USER_CONFIG" ]]; then
     LITELLM_CONFIG="$LITELLM_USER_CONFIG"
+    if [[ -z "$(find "$LITELLM_CONFIG" -perm -0004 2>/dev/null)" ]]; then
+      echo "Warning: ${LITELLM_CONFIG} is not readable by other users; the LiteLLM" >&2
+      echo "  image runs as uid 65532 and will fail to read it (chmod o+r, keep keys out" >&2
+      echo "  of it: api_key: os.environ/VAR)." >&2
+    fi
   else
     LITELLM_CONFIG="$(mktemp_yml)"
     TEMP_FILES+=("$LITELLM_CONFIG")
-    FULL_MODEL="${PROVIDER_LITELLM_PREFIX}${PROVIDER_MODEL}"
-    {
-      printf 'model_list:\n'
-      printf '  - model_name: %s\n' "$PROVIDER_MODEL"
-      printf '    litellm_params:\n'
-      printf '      model: %s\n' "$FULL_MODEL"
-      [[ -n "$PROVIDER_LITELLM_API_BASE" ]] && printf '      api_base: %s\n' "$PROVIDER_LITELLM_API_BASE"
-      if [[ "${PROVIDER_SUPPORTS_THINKING:-}" == "false" ]]; then
-        printf '    model_info:\n'
-        printf '      supports_thinking: false\n'
-      fi
-      printf 'litellm_settings:\n'
-      printf '  drop_params: true\n'
-    } > "$LITELLM_CONFIG"
   fi
   export LITELLM_CONFIG
+
+  LITELLM_IMAGE="${TRIGON_LITELLM_IMAGE:-$LITELLM_IMAGE_DEFAULT}"
+
+  # Per-session master key: LiteLLM refuses to start without one, and it is the
+  # only key the agent gets — the upstream provider key stays in the sidecar
+  # (threat-model G2). Both reach litellm by name only, from this environment,
+  # so neither is written to a file.
+  LITELLM_MASTER_KEY="sk-trigon-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  export LITELLM_MASTER_KEY
+  export TRIGON_UPSTREAM_API_KEY=""
 
   # Generate compose fragment for the sidecar
   LITELLM_COMPOSE="$(mktemp_yml)"
@@ -426,7 +559,7 @@ services:
         condition: service_healthy
 
   litellm:
-    image: ghcr.io/berriai/litellm:main-stable
+    image: ${LITELLM_IMAGE}
     volumes:
       - ${LITELLM_CONFIG}:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000"]
@@ -436,6 +569,8 @@ services:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - AWS_REGION=${AWS_REGION:-us-east-1}
+      - LITELLM_MASTER_KEY
+      - TRIGON_UPSTREAM_API_KEY
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness')\" 2>/dev/null || exit 1"]
       interval: 3s
@@ -484,12 +619,30 @@ if [[ -n "$API_KEY_VALUE" ]]; then
       echo "API key loaded (\$$PROVIDER_API_KEY_ENV) — API billing active."
       ;;
     litellm-proxy)
-      # Append key to the generated litellm config (no-op for user-supplied config)
-      if [[ -z "$LITELLM_USER_CONFIG" ]]; then
-        printf '      api_key: %s\n' "$API_KEY_VALUE" >> "$LITELLM_CONFIG"
-      fi
+      # The sidecar reads it from its environment (os.environ/ in the config).
+      TRIGON_UPSTREAM_API_KEY="$API_KEY_VALUE"
       ;;
   esac
+fi
+
+# Generated LiteLLM config: references the upstream key by env var name only,
+# so the file holds no secret and can be world-readable (uid 65532 reads it).
+if [[ "$PROVIDER_TYPE" == "litellm-proxy" && -z "$LITELLM_USER_CONFIG" ]]; then
+  {
+    printf 'model_list:\n'
+    printf '  - model_name: %s\n' "$PROVIDER_MODEL"
+    printf '    litellm_params:\n'
+    printf '      model: %s\n' "${PROVIDER_LITELLM_PREFIX}${PROVIDER_MODEL}"
+    [[ -n "$PROVIDER_LITELLM_API_BASE" ]] && printf '      api_base: %s\n' "$PROVIDER_LITELLM_API_BASE"
+    [[ -n "$TRIGON_UPSTREAM_API_KEY" ]] && printf '      api_key: os.environ/TRIGON_UPSTREAM_API_KEY\n'
+    if [[ "${PROVIDER_SUPPORTS_THINKING:-}" == "false" ]]; then
+      printf '    model_info:\n'
+      printf '      supports_thinking: false\n'
+    fi
+    printf 'litellm_settings:\n'
+    printf '  drop_params: true\n'
+  } > "$LITELLM_CONFIG"
+  chmod 644 "$LITELLM_CONFIG"
 fi
 
 # ── Provider env var injection ────────────────────────────────────────────────
@@ -505,8 +658,9 @@ case "$PROVIDER_TYPE" in
   litellm-proxy)
     EXTRA_ARGS+=(-e "ANTHROPIC_BASE_URL=http://litellm:4000")
     EXTRA_ARGS+=(-e "ANTHROPIC_MODEL=${PROVIDER_MODEL}")
-    # Both Claude Code and OpenCode require a non-empty API key for proxied endpoints
-    EXTRA_ARGS+=(-e "ANTHROPIC_API_KEY=${API_KEY_VALUE:-sk-litellm-passthrough}")
+    # The agent authenticates to the sidecar with the per-session master key;
+    # it never sees the upstream provider key (G2).
+    EXTRA_ARGS+=(-e "ANTHROPIC_API_KEY=${LITELLM_MASTER_KEY}")
     ;;
 esac
 
@@ -556,7 +710,11 @@ if [[ $PLAYWRIGHT_HEADLESS -eq 1 ]]; then
     echo "Error: --playwright and --playwright-headless cannot both be specified." >&2; exit 1
   fi
 
-
+  # mcp-config-headless.json runs the MCP with --isolated (an in-memory browser
+  # profile). A profile on disk lives in the settings dir and keeps Chrome's
+  # SingletonLock when the container stops; the lock names the old container's
+  # hostname, so every later session's browser refused to start ("Browser is
+  # already in use"). Isolation also keeps no browser state across sessions.
   MCP_CONFIG="${PROJECT_ROOT}/.mcp.json"
   [[ -f "$MCP_CONFIG" ]] && cp "$MCP_CONFIG" "${MCP_CONFIG}.backup"
   cp "${COMPOSE_DIR}/mcp-config-headless.json" "$MCP_CONFIG"
@@ -667,8 +825,15 @@ if [[ $AIR_GAP -eq 1 ]]; then
   AIR_GAP_COMPOSE="$(mktemp_yml)"
   TEMP_FILES+=("$AIR_GAP_COMPOSE")
 
+  # With --audit the agent shares the audit gateway's network namespace
+  # (network_mode: service:audit-gw), so it has no `networks:` of its own —
+  # isolating audit-gw is what severs the agent's egress. Without --audit we
+  # isolate the agent (trigon) service directly.
+  AIRGAP_TARGET="${SERVICE_NAME}"
+  [[ $AUDIT -eq 1 ]] && AIRGAP_TARGET="audit-gw"
+
   if [[ "$PROVIDER_TYPE" == "litellm-proxy" ]]; then
-    # Agent: air_gap only (no internet). LiteLLM: air_gap + default (needs host for Ollama).
+    # Egress owner: air_gap only (no internet). LiteLLM: air_gap + default (needs host for Ollama).
     cat > "$AIR_GAP_COMPOSE" <<COMPOSE_EOF
 networks:
   air_gap:
@@ -676,7 +841,7 @@ networks:
     internal: true
 
 services:
-  ${SERVICE_NAME}:
+  ${AIRGAP_TARGET}:
     networks:
       - air_gap
   litellm:
@@ -692,7 +857,7 @@ networks:
     internal: true
 
 services:
-  ${SERVICE_NAME}:
+  ${AIRGAP_TARGET}:
     networks:
       - air_gap
 COMPOSE_EOF
@@ -702,8 +867,157 @@ COMPOSE_EOF
   echo "Air-gap: agent container isolated — no outbound internet."
 fi
 
+# ── --audit (network audit log) ───────────────────────────────────────────────
+# Enforced egress gateway: the agent shares the audit-gw netns
+# (network_mode: service:audit-gw) and cannot route around it. Every outbound
+# TCP connection is transparently redirected to mitmproxy in the sidecar and
+# logged; every DNS query (udp/tcp :53, any resolver) goes to mitmproxy's DNS
+# listener and is logged by name; everything else (UDP incl. QUIC, ICMP, IPv6)
+# is rejected and counted (compose/audit/entrypoint.sh, G6). Default depth is
+# destination-only (SNI + bytes);
+# --audit-decrypt adds TLS interception for CA-accepting (honest) flows. See
+# docs/audit-design.md. NET_ADMIN is scoped to the sidecar (NFR-9); the log lives
+# in a sidecar-only dir the agent cannot reach (NFR-4).
+
+# The decrypt/degraded knobs are meaningless without --audit.
+if [[ $AUDIT -eq 0 ]] && \
+   { [[ $AUDIT_DECRYPT -eq 1 ]] || [[ $AUDIT_DECRYPT_FAIL_CLOSED -eq 1 ]] || [[ $AUDIT_ALLOW_DEGRADED -eq 1 ]]; }; then
+  echo "Error: --audit-decrypt / --audit-decrypt-fail-closed / --audit-allow-degraded require --audit." >&2
+  exit 1
+fi
+if [[ $AUDIT_DECRYPT_FAIL_CLOSED -eq 1 && $AUDIT_DECRYPT -eq 0 ]]; then
+  echo "Error: --audit-decrypt-fail-closed requires --audit-decrypt." >&2
+  exit 1
+fi
+
+if [[ $AUDIT -eq 1 ]]; then
+  # FR-7: a host-netns (--playwright) container's traffic cannot be observed by a
+  # compose-level gateway. Refuse rather than silently miss egress.
+  if [[ $PLAYWRIGHT -eq 1 ]]; then
+    echo "Error: --audit and --playwright are incompatible." >&2
+    echo "  --playwright uses network_mode=host, whose egress the audit gateway cannot see." >&2
+    echo "  Use --playwright-headless (stays namespaced, routed through the gateway) instead." >&2
+    exit 1
+  fi
+
+  # The gateway exempts uid 0 from the REDIRECT so mitmproxy's own upstream isn't
+  # looped back (compose/audit/entrypoint.sh). A uid-0 agent would match that
+  # exemption and egress unlogged (threat-model G6). Running mitmdump under a
+  # dedicated uid wouldn't help: --root restores SETUID, so the agent could
+  # switch to it. Refuse instead of auditing partially (NFR-3, NFR-5).
+  if [[ $ROOT_MODE -eq 1 ]]; then
+    echo "Error: --audit and --root are incompatible." >&2
+    echo "  A root agent shares uid 0 with the audit gateway, which is exempt from" >&2
+    echo "  interception — none of its egress would be logged (threat-model G6)." >&2
+    exit 1
+  fi
+  if [[ "$LOCAL_UID" -eq 0 ]]; then
+    echo "Error: --audit cannot run when the host user is root (uid 0, e.g. CI)." >&2
+    echo "  The agent runs as your uid, and uid 0 is the audit gateway's own uid, which" >&2
+    echo "  is exempt from interception — none of its egress would be logged" >&2
+    echo "  (threat-model G6). Launch as an unprivileged user." >&2
+    exit 1
+  fi
+
+  # Custom image = mitmproxy + iptables (the stock mitmproxy image lacks iptables,
+  # which the transparent gateway needs). Build with ./build.sh --audit-gateway.
+  AUDIT_IMAGE="${TRIGON_AUDIT_IMAGE:-trigon-audit-gw:latest}"
+
+  # Sidecar-only log dir: NOT under the agent's project mount, so the agent
+  # cannot rewrite its own audit trail while it runs (NFR-4). Copied to
+  # AUDIT_LOG_DEST after the session (see audit_finalize near launch).
+  AUDIT_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/trigon-audit.XXXXXX")"
+  mkdir -p "${AUDIT_WORK_DIR}/.mitmproxy"   # bind target for the CA (decrypt path)
+  export AUDIT_WORK_DIR
+  # Final home (D7): per project under AUDIT_ROOT, never inside the project —
+  # a later session's agent could otherwise edit it. The slug is the project's
+  # basename plus a checksum of its full path, so same-named projects in
+  # different places don't share a directory.
+  _audit_slug="$(basename "$PROJECT_ROOT")"
+  _audit_slug="$(printf '%s' "$_audit_slug" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '-')"
+  _audit_slug="${_audit_slug:0:40}-$(printf '%s' "$PROJECT_ROOT" | cksum | cut -d' ' -f1)"
+  AUDIT_LOG_DEST="${AUDIT_ROOT}/${_audit_slug}"
+
+  AUDIT_DEPENDS="service_healthy"
+  [[ $AUDIT_ALLOW_DEGRADED -eq 1 ]] && AUDIT_DEPENDS="service_started"
+
+  AUDIT_COMPOSE="$(mktemp_yml)"
+  TEMP_FILES+=("$AUDIT_COMPOSE")
+  {
+    echo "services:"
+    echo "  ${SERVICE_NAME}:"
+    echo "    network_mode: \"service:audit-gw\""
+    echo "    depends_on:"
+    echo "      audit-gw:"
+    echo "        condition: ${AUDIT_DEPENDS}"
+    echo "  audit-gw:"
+    echo "    image: ${AUDIT_IMAGE}"
+    echo "    user: \"0:0\""
+    echo "    cap_drop:"
+    echo "      - ALL"
+    echo "    cap_add:"
+    echo "      - NET_ADMIN"     # iptables REDIRECT for transparent interception
+    echo "      - DAC_OVERRIDE"  # root writes log/CA into the host-owned bind mount
+    # Set here, not in the entrypoint: /proc/sys is read-only inside the
+    # container. The agent shares this netns, so these apply to it too. IPv6
+    # off: the gateway's rules cover IPv4, and v6 must not be a way around them
+    # (G6; entrypoint.sh refuses to start if it is still on). route_localnet
+    # lets the kernel deliver REDIRECTed packets to the local listener.
+    echo "    sysctls:"
+    echo "      - net.ipv6.conf.all.disable_ipv6=1"
+    echo "      - net.ipv6.conf.default.disable_ipv6=1"
+    echo "      - net.ipv4.conf.all.route_localnet=1"
+    echo "    entrypoint: [\"/bin/sh\", \"/opt/audit/entrypoint.sh\"]"
+    echo "    environment:"
+    echo "      - AUDIT_DECRYPT=${AUDIT_DECRYPT}"
+    echo "      - AUDIT_DECRYPT_FAIL_CLOSED=${AUDIT_DECRYPT_FAIL_CLOSED}"
+    echo "      - AUDIT_LOG_FILE=/audit-log/session.jsonl"
+    echo "    volumes:"
+    echo "      - ${COMPOSE_DIR}/audit/entrypoint.sh:/opt/audit/entrypoint.sh:ro"
+    echo "      - ${COMPOSE_DIR}/audit/audit_addon.py:/opt/audit/audit_addon.py:ro"
+    echo "      - ${COMPOSE_DIR}/audit/healthcheck.py:/opt/audit/healthcheck.py:ro"
+    echo "      - ${AUDIT_WORK_DIR}:/audit-log"
+    # --air-gap makes the air-gap fragment place audit-gw on the internal net
+    # (no egress); otherwise it needs host reachability for host-gateway routes.
+    if [[ $AIR_GAP -ne 1 ]]; then
+      echo "    extra_hosts:"
+      echo "      - \"host.docker.internal:host-gateway\""
+    fi
+    # Healthy = the TCP listener accepts AND the DNS listener answers through
+    # the addon, so the agent never starts with DNS unaudited (NFR-5).
+    echo "    healthcheck:"
+    echo "      test: [\"CMD\", \"python3\", \"/opt/audit/healthcheck.py\"]"
+    echo "      interval: 2s"
+    echo "      timeout: 3s"
+    echo "      retries: 30"
+    echo "      start_period: 4s"
+  } > "$AUDIT_COMPOSE"
+  COMPOSE_FILES+=("-f" "$AUDIT_COMPOSE")
+
+  # Decrypt path: trust the per-session CA in the agent (Node/Claude Code reads
+  # NODE_EXTRA_CA_CERTS). The CA dir is mounted read-only; the agent still cannot
+  # see the log itself (that stays in AUDIT_WORK_DIR, not the .mitmproxy subdir).
+  if [[ $AUDIT_DECRYPT -eq 1 ]]; then
+    EXTRA_ARGS+=(-v "${AUDIT_WORK_DIR}/.mitmproxy:/audit-ca:ro")
+    EXTRA_ARGS+=(-e "NODE_EXTRA_CA_CERTS=/audit-ca/mitmproxy-ca-cert.pem")
+  fi
+
+  _audit_depth="destination-only"
+  if [[ $AUDIT_DECRYPT -eq 1 ]]; then
+    if [[ $AUDIT_DECRYPT_FAIL_CLOSED -eq 1 ]]; then
+      _audit_depth="decrypt (fail-closed)"
+    else
+      _audit_depth="decrypt (pass-through-SNI)"
+    fi
+  fi
+  echo "Audit: enforced gateway enabled — depth: ${_audit_depth}; NET_ADMIN scoped to audit-gw."
+  echo "Audit: log will be written to ${AUDIT_LOG_DEST}/"
+  [[ $AUDIT_ALLOW_DEGRADED -eq 1 ]] && echo "Audit: --audit-allow-degraded — will launch even if the gateway is unhealthy (fail-open)."
+  [[ "$PROVIDER_TYPE" == "litellm-proxy" ]] && echo "Audit: note — the agent's egress is audited; the litellm→provider hop is a documented coverage gap (see docs/audit-design.md §3.2)."
+fi
+
 # ── Auth conflict guard (claude-code only) ────────────────────────────────────
-# litellm-proxy always injects a dummy ANTHROPIC_API_KEY; a pre-existing
+# litellm-proxy always injects an ANTHROPIC_API_KEY (its per-session key); a pre-existing
 # claude.ai OAuth session in the settings dir will conflict with it.
 if [[ "$AGENT" == "claude-code" ]]; then
   _will_inject_key=0
@@ -752,6 +1066,7 @@ for i in "${!PROJECT_PATHS[@]}"; do
 done
 echo "Agent: ${AGENT} | Provider: ${PROVIDER_NAME} | Mode: ${MODE} | Model: ${PROVIDER_MODEL:-default}"
 echo "Container: ${NAME} | Settings: ${CLAUDE_SETTINGS_DIR}"
+echo "Compose project: ${COMPOSE_PROJECT}"
 [[ $AIR_GAP -eq 1 ]] && echo "Network: air-gapped"
 echo "Compose: ${COMPOSE_FILES[*]}"
 
@@ -769,10 +1084,81 @@ elif [[ $DRY_RUN -eq 1 ]]; then
 else
   echo "Error: Docker Compose not found." >&2; exit 1
 fi
+# Every compose call below (run, the audit finalize, teardown) goes through
+# COMPOSE_CMD, so all of them are scoped to this session's project.
+COMPOSE_CMD+=(-p "$COMPOSE_PROJECT")
+
+# ── Audit gateway image preflight (fail closed) ───────────────────────────────
+# The audit gateway needs a purpose-built image (mitmproxy + iptables). If it is
+# missing, refuse rather than let compose try to pull a nonexistent tag and fail
+# mid-launch — and never silently run unaudited (NFR-5).
+if [[ $AUDIT -eq 1 && $DRY_RUN -eq 0 ]]; then
+  if ! docker image inspect "$AUDIT_IMAGE" >/dev/null 2>&1; then
+    echo "Error: audit gateway image '${AUDIT_IMAGE}' not found." >&2
+    echo "  Build it first:  ./build.sh --audit-gateway" >&2
+    echo "  (or set TRIGON_AUDIT_IMAGE to an image with iptables + mitmdump)." >&2
+    exit 1
+  fi
+fi
+
+# ── --audit finalize: export the sidecar log + write the session summary ──────
+# Called from cleanup once a real session has run (never under --dry-run), so
+# the log is exported even if the session exits non-zero or the launcher is
+# interrupted — cleanup removes the sidecar-only work dir right after. The log
+# is copied to AUDIT_LOG_DEST (0700 dir, 0444 files); an absent log means the
+# gateway saw no egress (zero-egress proof, FR-9). The chain head is printed so
+# the user can keep it outside the log directory: it is what exposes a later
+# truncation or wholesale rewrite (docs/audit-design.md §5.4).
+# shellcheck disable=SC2329  # invoked from cleanup (EXIT trap)
+audit_finalize() {
+  # Stop the gateway before reading its log: a graceful stop makes the addon
+  # flush connections/attempts still open at session end, and the sidecar must
+  # not outlive the session (its log dir is removed in cleanup). COMPOSE_CMD
+  # carries -p, so this only ever touches this session's gateway.
+  "${COMPOSE_CMD[@]}" "${COMPOSE_FILES[@]}" rm --stop --force -v audit-gw >/dev/null 2>&1 || true
+  local ats base jsonl summary chain
+  # umask 077: any directory mkdir -p creates here is 0700 from the start.
+  if ! (umask 077 && mkdir -p "$AUDIT_LOG_DEST"); then
+    # Never lose the log: keep the work dir (cleanup skips an emptied
+    # AUDIT_WORK_DIR) and say where it is.
+    echo "ERROR: cannot create ${AUDIT_LOG_DEST}; the raw audit log is kept in ${AUDIT_WORK_DIR}" >&2
+    AUDIT_WORK_DIR=""
+    return 0
+  fi
+  chmod 700 "$AUDIT_ROOT" "$AUDIT_LOG_DEST" || echo "Warning: could not chmod 700 ${AUDIT_LOG_DEST}" >&2
+  ats="$(date -u +%Y%m%dT%H%M%SZ)"
+  # The compose project name is sanitized and unique per launch, so concurrent
+  # sessions on one project never write the same file.
+  base="${COMPOSE_PROJECT}-${ats}"
+  jsonl="${AUDIT_LOG_DEST}/session-${base}.jsonl"
+  summary="${AUDIT_LOG_DEST}/summary-${base}.txt"
+  if [[ -f "${AUDIT_WORK_DIR}/session.jsonl" ]]; then
+    cp "${AUDIT_WORK_DIR}/session.jsonl" "$jsonl"
+  else
+    : > "$jsonl"
+  fi
+  # Under --air-gap the summary may call a session that only talked to its
+  # internal peers (the litellm sidecar) zero-egress (FR-9).
+  local airgap_arg=()
+  [[ $AIR_GAP -eq 1 ]] && airgap_arg=(--air-gap)
+  if chain="$(python3 "${LIB_DIR}/audit_summary.py" ${airgap_arg[@]+"${airgap_arg[@]}"} "$jsonl" "$summary")"; then
+    echo "Audit: hash chain ${chain}"
+    echo "Audit: keep that head hash outside ${AUDIT_ROOT} — it is what detects a"
+    echo "  later truncation or rewrite. Check with:"
+    echo "  python3 ${LIB_DIR}/audit_summary.py --verify '${jsonl}' <head>"
+  else
+    echo "WARNING: audit log hash chain did not verify: ${chain:-summary failed}" >&2
+  fi
+  chmod 444 "$jsonl" "$summary" 2>/dev/null || true
+  echo "Audit: log + summary written to ${AUDIT_LOG_DEST}"
+}
 
 # ── Launch ────────────────────────────────────────────────────────────────────
 # run_compose runs the assembled command — or, under --dry-run, prints it
-# (shell-quoted) and exits before any container starts.
+# (shell-quoted) and exits before any container starts. A failing session is
+# recorded in run_status rather than tripping set -e, so cleanup still exports
+# the audit log before the exit status is passed on.
+run_status=0
 run_compose() {
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '[dry-run] would run:'
@@ -780,7 +1166,8 @@ run_compose() {
     printf '\n'
     exit 0
   fi
-  "$@"
+  SESSION_LAUNCHED=1
+  "$@" || run_status=$?
 }
 
 if [[ "$AGENT" == "opencode" ]]; then
@@ -812,3 +1199,5 @@ else
       "${EXTRA_ARGS[@]}" -it "$SERVICE_NAME"
   fi
 fi
+
+exit $run_status

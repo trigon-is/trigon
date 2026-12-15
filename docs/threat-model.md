@@ -103,7 +103,10 @@ Proposed mitigations:
 
 Status: **implemented 2026-07-06** (deny-list of system roots, `$HOME`,
 credential dirs and Trigon settings dirs; paths symlink-resolved via `pwd -P`
-before checking; `--allow-unsafe-mount` overrides with a warning). `:ro`
+before checking; `--allow-unsafe-mount` overrides with a warning). Since
+2026-10-31 the list also covers the `--audit` log root
+(`~/.local/state/trigon/audit` or `$TRIGON_AUDIT_DIR`) and every parent of it, so
+no agent can mount past audit logs (M7 decision D7). `:ro`
 default mounts remain **proposed**.
 
 ### G2 — Credential exposure via `/settings` (`$HOME`)
@@ -261,6 +264,8 @@ workflow. Covered by `tests/cli/hardening.bats`.
 - **Is a real sandbox runtime (gVisor / Kata) on the table**, or do we stay with
   stock runc + hardening? This is the line between "raise the bar" and "actually
   defend against kernel escape" (G-class #4).
+  *(2026-11-04: Kata/microVM adopted as a long-term goal, paired with an in-guest
+  observer. See `docs/internal/agentsight-feasibility.md` §6a.)*
 - **Sequencing:** land this threat-model doc first (done), then prototype the
   cheap wins (mount deny-list + hardening defaults) in `trigon-up.sh` and
   `compose/base.yml`.
