@@ -639,3 +639,13 @@ It looks like everything is passing."
 **Context**: CONSTRUCTION — M7 complete; the user opens and merges the PR.
 
 ---
+
+## Post-merge — PR #4 merged without the untrack commit
+**Timestamp**: 2026-12-15
+**User Input**: "Ok, I did this: [pasted: `git push origin feature/audit-inception` (40b7106..99dda7c); `gh pr create …` → https://github.com/trigon-is/trigon/pull/4; `gh pr merge --merge` ("has diverged from local branch", then "Merged pull request #4"); `git switch master && git pull` → "error: The following untracked working tree files would be overwritten by merge: .claude/settings.local.json … Aborting"; `git status`: master behind origin/master by 51, untracked `.claude/` and `audit-log/`]
+
+What should I do about the .claude/settings.local.json in my local computer ?"
+**AI Response**: The push went up to `99dda7c`, so PR #4 merged without `c67d881` (untrack) and `94c897d`; master now tracks the file. The local copy is byte-identical to master's blob (2f42c42). Steps given: back the file up and remove it, pull (fast-forward), land the two remaining commits through a small follow-up PR, pull again (which deletes the file, since master stops tracking it), restore the backup (now ignored). `audit-log/` is pre-D7 logs, ignored once master's .gitignore is pulled.
+**Context**: Post-merge clean-up of M7.
+
+---
