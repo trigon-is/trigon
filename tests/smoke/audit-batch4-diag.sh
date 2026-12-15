@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # Diagnostics after a failing tests/smoke/audit-batch4.sh run: prints the end
-# of each session's output, every record of each session's audit log, the agent
-# image's Claude Code version, and runs one plain session (no --audit) with the
-# smoke login, to tell "the login/agent is broken" from "the gateway breaks it".
+# of each session's output, every record of each session's audit log and the
+# agent image's Claude Code version, then starts the litellm sidecar image
+# alone with the config the launcher writes, at mode 0600 and 0644. (Run 2 used
+# a plain session without --audit here, which showed the smoke login was fine.)
 # Run on the host after audit-batch4.sh:
 #
 #   tests/smoke/audit-batch4-diag.sh
 set -uo pipefail
 
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="${SMOKE_WORK:-/tmp/trigon-smoke4}"
-SMOKE_SETTINGS="${SMOKE_SETTINGS:-$HOME/.trigon-settings-smoke}"
 AUDIT_ROOT="${TRIGON_AUDIT_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/trigon/audit}"
 if [[ -t 1 ]]; then B=$'\e[1m'; G=$'\e[32m'; R=$'\e[31m'; N=$'\e[0m'; else B=; G=; R=; N=; fi
 hdr() { printf '\n%s━━ %s%s\n' "$B" "$1" "$N"; }
@@ -47,15 +46,33 @@ done
 hdr "Claude Code version in the agent image"
 docker run --rm --entrypoint claude claude-code-dev:latest --version 2>&1 | tail -2
 
-hdr "A plain session (no --audit) with the smoke login"
-mkdir -p "$WORK/plain"
-printf 'Reply with exactly: PLAIN-OK\n' > "$WORK/prompt-plain.md"
-CLAUDE_SETTINGS_DIR="$SMOKE_SETTINGS" "$REPO/trigon-up.sh" "$WORK/plain" --name smoke-plain --yolo \
-  --prompt-file "$WORK/prompt-plain.md" </dev/null >"$WORK/plain.out" 2>&1
-rc=$?
-clean "$WORK/plain.out" | tail -12
-if [[ $rc -eq 0 ]] && grep -q PLAIN-OK "$WORK/plain.out"; then
-  printf '   %sPASS%s plain session works: the smoke login is fine, so the failure is in the --audit path\n' "$G" "$N"
-else
-  printf '   %sFAIL%s plain session exited %d: Claude Code itself fails (login expired? see above), not the gateway\n' "$R" "$N" "$rc"
-fi
+hdr "litellm sidecar: does it start with the config the launcher writes?"
+# Host run 3: under --air-gap the litellm sidecar exited 1 ("dependency failed
+# to start"). The launcher writes its config with mktemp (mode 0600, your uid);
+# an image that runs as another uid can't read that. Same config, both modes.
+LITELLM_IMAGE="ghcr.io/berriai/litellm:main-stable"
+docker image inspect --format 'image: {{.Id}}  created {{.Created}}  user "{{.Config.User}}"' "$LITELLM_IMAGE" 2>&1
+for mode in 600 644; do
+  cfg="$WORK/litellm-$mode.yaml"
+  printf 'model_list:\n  - model_name: qwen2.5-coder:7b\n    litellm_params:\n      model: ollama/qwen2.5-coder:7b\n      api_base: http://host.docker.internal:11434\nlitellm_settings:\n  drop_params: true\n' > "$cfg"
+  chmod "$mode" "$cfg"
+  name="smoke-litellm-diag-$mode"
+  docker rm -f "$name" >/dev/null 2>&1
+  docker run -d --name "$name" -v "$cfg:/app/config.yaml:ro" "$LITELLM_IMAGE" \
+    --config /app/config.yaml --port 4000 >/dev/null 2>&1
+  ok=""
+  for _ in $(seq 1 40); do
+    state="$(docker inspect --format '{{.State.Status}}' "$name" 2>/dev/null)"
+    [[ "$state" != running ]] && break
+    docker exec "$name" python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness')" >/dev/null 2>&1 && { ok=1; break; }
+    sleep 1
+  done
+  if [[ -n "$ok" ]]; then
+    printf '   %sPASS%s config mode %s: litellm starts and answers /health/liveliness\n' "$G" "$N" "$mode"
+  else
+    printf '   %sFAIL%s config mode %s: litellm %s (exit %s); its last log lines:\n' "$R" "$N" "$mode" \
+      "${state:-?}" "$(docker inspect --format '{{.State.ExitCode}}' "$name" 2>/dev/null)"
+    docker logs "$name" 2>&1 | tail -15 | sed 's/^/        /'
+  fi
+  docker rm -f "$name" >/dev/null 2>&1
+done

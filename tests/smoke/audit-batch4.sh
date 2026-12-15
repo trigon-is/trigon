@@ -377,7 +377,7 @@ fi
 # ── C. --playwright-headless ──────────────────────────────────────────────────
 step "C. --playwright-headless: Chromium's egress goes through the gateway" \
      "--audit allows --playwright-headless (D5) on the claim that Chromium in the container is audited too."
-printf '1. Run `python3 probe.py headless %s` in the current directory exactly once.\n2. Then use the Playwright MCP browser tools (browser_navigate) to open https://www.iana.org/ and read the page title. Do not use WebFetch, curl or any other tool for that page.\nReply with the last line the probe printed and the page title. Do not edit or create any files yourself.\n' "$TAG" > "$WORK/prompt-headless.md"
+printf '1. Run `python3 probe.py headless %s %s` in the current directory exactly once.\n2. Then use the Playwright MCP browser tools (browser_navigate) to open https://www.iana.org/ and read the page title. Do not use WebFetch, curl or any other tool for that page.\nReply with the last line the probe printed and the page title. Do not edit or create any files yourself.\n' "$TAG" "$SECRET" > "$WORK/prompt-headless.md"
 note "running smoke-headless (output: $WORK/headless.out)…"
 CLAUDE_SETTINGS_DIR="$SMOKE_SETTINGS" "$TRIGON" "$WORK/headless" --name smoke-headless --audit --playwright-headless --yolo \
   --prompt-file "$WORK/prompt-headless.md" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} </dev/null >"$WORK/headless.out" 2>&1
