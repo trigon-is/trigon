@@ -1,7 +1,9 @@
 # AgentSight + Trigon — Feasibility Exploration
 
 **Date:** 2026-11-04
-**Status:** exploration, nothing decided. Facts about AgentSight come from its paper and
+**Status:** exploration, nothing decided. Runc spike under way on `spike/agentsight`
+(2026-12-15): AgentSight v1.0.36 is pinned, and what its source already answers is in
+§9.2. Host results pending. Facts about AgentSight come from its paper and
 GitHub docs (sources at the end), not from running it. Items marked *(verify)* are
 inferences or doc gaps that the spike in §7 has to check.
 
@@ -276,6 +278,99 @@ plan. If 2 or 6 fail, keep tool-call logging in Trigon and cite AgentSight as re
 
 These are observers or enforcers at the kernel level, not harnesses. They sit next to
 harnesses in the survey.
+
+## 9. Spike results (runc)
+
+**Status: script ready, host run pending.** Script: `tests/spike/agentsight-spike.sh`
+(steps 1–8 of §7; run on the Docker host as the normal user, it asks for sudo).
+
+### 9.1 Pinned release and install
+
+**AgentSight v1.0.36** (released 2026-11-26). The project has moved from the 0.2.x
+crate assumed in §1 to 1.0.x, with monthly releases. Release assets are static binaries
+per architecture. GitHub publishes asset digests, and the script refuses any other
+binary:
+
+| Asset | sha256 |
+|---|---|
+| `agentsight-x86_64` | `d501f5626ac3c132e7071533cc8991e0d07af78554a2b46d0e6d907fed5c831e` |
+| `agentsight-aarch64` | `95e0c853494d9cbfb6a276ecd398f1b864e5784fe60e1f22be500e2009a2bede` |
+
+```bash
+curl -fL -o /tmp/agentsight https://github.com/eunomia-bpf/agentsight/releases/download/v1.0.36/agentsight-x86_64
+echo 'd501f5626ac3c132e7071533cc8991e0d07af78554a2b46d0e6d907fed5c831e  /tmp/agentsight' | sha256sum -c - \
+  && sudo install -m 0755 -o root -g root /tmp/agentsight /usr/local/bin/agentsight
+```
+
+Install it root-owned (`/usr/local/bin`), not in `~/.local/bin` as upstream's guide
+suggests: it runs under sudo, so a binary the user can write is a route to root.
+Homebrew (`eunomia-bpf/tap`) and `ghcr.io/eunomia-bpf/agentsight` also exist. The spike
+uses neither.
+
+### 9.2 What the v1.0.36 source already answers
+
+Read from the tagged source (`collector/src/main.rs`, `cmd_trace.rs`,
+`agentsight-capture/src/binary_resolver.rs`, `bpf/sslsniff.c`,
+`ext/analysis/src/sinks/sqlite.rs`). The host run confirms or refutes each point.
+
+- **CLI.** `record` is the durable-capture command: `-c/--comm` or `-p/--pid` (mutually
+  exclusive), `--binary-path`, `--db`, `--no-server`, `--content-redaction
+  preview|full|off`, or `-- <cmd>`. `record -- <cmd>` stops the child before `exec`,
+  attaches the probes, then drops it to `SUDO_UID`/`SUDO_GID`, so the agent itself stays
+  unprivileged. `debug trace` adds `--trace-net`, `--ssl-uid`, `--http-filter`, OTLP.
+  SIGINT and SIGTERM both shut down cleanly.
+- **Containers (§4 "binary inside the overlay").** Now first-class:
+  `--binary-path docker://<name|id>` runs `docker inspect` (as root) for the init PID,
+  walks its descendants and attaches to the first process whose ELF embeds SSL (or maps
+  `libssl.so`), via `/proc/<pid>/exe`. There is also `k8s://`. No hand-tuned paths.
+- **Attribution (§4).** There is **no per-cgroup filter in the CLI**. The process probe
+  binary has `--cgroup-filter`, but `record` doesn't expose it. Per container means
+  `-p <agent host PID>` (process probe follows descendants) plus `docker://`. But
+  **a pinned `--binary-path` drops sslsniff's pid filter on purpose** (`build_ssl_args`:
+  "the uprobe is already scoped to that ELF"). Two Trigon containers from the same image
+  run the same ELF (same overlay lower-layer inode), so the SSL side of one recorder
+  should also see the other session. Rows keep `pid`, and sslsniff events carry
+  `container_id`, so separating them after the fact may be possible. Step 6 measures
+  this.
+- **Evasion (§2, step 5).** sslsniff hooks the host's own `libssl.so` plus the one
+  `--binary-path` target. A Bash-tool child in the container (`curl`, Python) loads the
+  *container's* `libssl.so.3`, which is a different inode. Expected result: no plaintext
+  from `record`, only process/connect rows. The script also hooks
+  `/proc/<pid>/root/…/libssl.so.3` directly, to see whether a second hook would close
+  that gap. Static Go (`crypto/tls`) can never be hooked this way.
+- **Output.** SQLite (`--db`, else `./agentsight-<ts>.db`). Tables `llm_calls` (request
+  and response bodies), `tool_calls` (`tool_name`, `input_json`, `output_json`),
+  `process_nodes`, `audit_events`, `network_targets`, `token_usage`,
+  `resource_samples`. Export: `report export -o file.json` (snapshot JSON),
+  `report prompts --json`, `report audit --json`. OTLP from `debug trace --otel`.
+- **Secrets (§4).** Redaction now exists and is **on by default**:
+  `--content-redaction preview` masks high-confidence secrets (provider keys incl.
+  `sk-ant-`, JWTs, key=value secrets, PII) before storage, keeping a few characters at
+  each end. `full` replaces them with `[REDACTED:<rule>]`. The HTTP analyzer also
+  removes `Authorization` headers by default. Step 7 greps every DB, export and log for
+  the full value *and* a middle slice of each real credential, which preview never
+  keeps.
+- **Not needed for Trigon:** `bind` (web API plus an optional relay through
+  `app.agentsight.us`), `monitor`, `top`, `vis`. The script always passes `--no-server`.
+
+### 9.3 Results
+
+*(pending: filled in from the host run's output)*
+
+| Step | Result | Notes |
+|---|---|---|
+| 1. Baseline on the host | | |
+| 2. Trigon container, no `--audit` | | |
+| 3. `--audit --audit-decrypt` | | |
+| 4. OpenCode (Bun / BoringSSL) | | |
+| 5. Evasion (informational) | | |
+| 6. Two concurrent sessions | | |
+| 7. Secrets | | |
+| 8. Overhead and stability | | |
+
+### 9.4 Decision
+
+*(pending: the §7 rule applied to 9.3)*
 
 ## Sources
 

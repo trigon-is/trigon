@@ -35,6 +35,15 @@ var injection in the launch script.
 
 ## Current state (as of 2026-12-15)
 
+### In progress (2026-12-15): AgentSight runc spike, branch `spike/agentsight`
+
+- `tests/spike/agentsight-spike.sh` runs §7 steps 1–8 of
+  `docs/internal/agentsight-feasibility.md` on the host (pinned AgentSight v1.0.36,
+  sha256-checked). Next: the user runs it and pastes the output. Then fill in §9.3 and
+  apply the decision rule in §9.4. Not an AI-DLC cycle.
+- Prediction from the source (§9.2): step 6 may fail on the SSL side. A pinned
+  `--binary-path` drops sslsniff's pid filter, and same-image containers share the ELF.
+
 ### Recent changes (2026-12-15) — M7 `--audit` merged to `master`; AI-DLC cycle closed
 
 - **No active AI-DLC cycle.** M7 is merged (PR #4, #5) and live-verified
