@@ -296,11 +296,8 @@ binary:
 | `agentsight-x86_64` | `d501f5626ac3c132e7071533cc8991e0d07af78554a2b46d0e6d907fed5c831e` |
 | `agentsight-aarch64` | `95e0c853494d9cbfb6a276ecd398f1b864e5784fe60e1f22be500e2009a2bede` |
 
-```bash
-curl -fL -o /tmp/agentsight https://github.com/eunomia-bpf/agentsight/releases/download/v1.0.36/agentsight-x86_64
-echo 'd501f5626ac3c132e7071533cc8991e0d07af78554a2b46d0e6d907fed5c831e  /tmp/agentsight' | sha256sum -c - \
-  && sudo install -m 0755 -o root -g root /tmp/agentsight /usr/local/bin/agentsight
-```
+`tests/spike/install-agentsight.sh` downloads the asset, checks the sha256 and installs it
+to `/usr/local/bin`.
 
 Install it root-owned (`/usr/local/bin`), not in `~/.local/bin` as upstream's guide
 suggests: it runs under sudo, so a binary the user can write is a route to root.

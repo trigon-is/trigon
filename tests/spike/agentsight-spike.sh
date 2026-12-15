@@ -26,8 +26,8 @@
 #   tests/spike/agentsight-spike.sh                 # all steps, ~20–30 min
 #   SPIKE_STEPS="1 2 5 7" tests/spike/agentsight-spike.sh
 #
-# Install the pinned AgentSight first (see AS_VERSION below; the commands are
-# printed if it is missing). Uses the smoke login (~/.trigon-settings-smoke, as
+# Install the pinned AgentSight first: tests/spike/install-agentsight.sh (the
+# preflight says so if it is missing). Uses the smoke login (~/.trigon-settings-smoke, as
 # in tests/smoke/) or ANTHROPIC_API_KEY, and the host's own `claude` login for
 # step 1. Works in /tmp/trigon-spike-agentsight; containers are named spike-*.
 # Every run uses fresh random tags, so a tag found in a DB came from this run.
@@ -88,11 +88,7 @@ case "$(uname -m)" in
   *) fail "no AgentSight release for $(uname -m)"; exit 1 ;;
 esac
 AS="${AGENTSIGHT:-$(command -v agentsight || true)}"
-install_hint() {
-  note "Install the pinned release (root-owned, because it runs under sudo):"
-  note "  curl -fL -o /tmp/agentsight https://github.com/eunomia-bpf/agentsight/releases/download/$AS_VERSION/$AS_ASSET"
-  note "  echo '$AS_SHA  /tmp/agentsight' | sha256sum -c - && sudo install -m 0755 -o root -g root /tmp/agentsight /usr/local/bin/agentsight"
-}
+install_hint() { note "Install the pinned release, then re-run:  $REPO/tests/spike/install-agentsight.sh"; }
 if [[ -z "$AS" || ! -x "$AS" ]]; then
   fail "agentsight not found"; install_hint; exit 1
 fi
