@@ -649,3 +649,37 @@ What should I do about the .claude/settings.local.json in my local computer ?"
 **Context**: Post-merge clean-up of M7.
 
 ---
+
+## Post-merge — batch1 smoke from `master`; PR #5 not yet merged
+**Timestamp**: 2026-12-15
+**User Input**: "Ok, I did that, here's the output: [pasted `tests/smoke/audit-batch1.sh` run on `master`: preflight PASS; 1a `--audit --root` refused; 1b `sudo trigon-up.sh --audit` refused; 2 two concurrent gateways (trigon-smoke-a-a77f1e-audit-gw-1, trigon-smoke-b-747eae-audit-gw-1), 2 compose projects, both sessions exited 0; 2b nothing left; 3 no audit-log/ in the projects, logs under ~/.local/state/trigon/audit/, dir 0700, file 0444; 3b chain verified — 28 records; 3c edited line and cut-off tail detected; 3d audit dir mount refused; Result: 18 passed, 0 failed, 0 skipped]"
+**AI Response**: Batch 1 passes from `master`. Checked the remote: the follow-up branch was pushed and PR #5 exists, but it was not merged (`origin/master` still at the PR #4 merge, the file still tracked). Gave the steps: `gh pr merge 5 --merge`, pull, restore the backup.
+**Context**: Post-merge clean-up of M7.
+
+---
+
+## Post-merge — PR #5 merged; restoring the local settings file
+**Timestamp**: 2026-12-15
+**User Input**: "Ok, I merged PR #5 : [pasted: `gh pr merge 5 --merge` → "Merged pull request #5 (Stop tracking .claude/settings.local.json)"; `git pull` fast-forward 0e5d3d7..3cdf932, deleting `.claude/settings.local.json`; `cp ~/settings.local.json.bak .claude/settings.local.json` twice → "cannot create regular file '.claude/settings.local.json': No such file or directory"; the backup exists in ~]
+
+Should I make a .claude dir ?"
+**AI Response**: Yes — git removed the then-empty `.claude/` directory along with the file (a step the earlier instructions missed): `mkdir -p .claude`, copy the backup back, check `git status`, then delete the backup. The file is ignored now.
+**Context**: Post-merge clean-up of M7.
+
+---
+
+## Post-merge — working tree clean
+**Timestamp**: 2026-12-15
+**User Input**: "done, working tree is clean"
+**AI Response**: M7 is complete on `master`. Listed loose ends: the AI-DLC docs on `master` still point at opening the PR (offered to close the cycle), the merged feature branch can be deleted, and the carried-forward known issues.
+**Context**: M7 merged.
+
+---
+
+## Cycle closed
+**Timestamp**: 2026-12-15
+**User Input**: "yes, mark the AI-DLC cycle closed now"
+**AI Response**: On branch `docs/close-audit-cycle` (off `master`): aidlc-state marks the cycle closed (merged via PR #4 + #5; smoke results; carried-forward items: Claude Code + `--air-gap` first-run screen, pinned-image maintenance, `.playwright-mcp/` in the project, the G6 allow-list), Stage Progress gains the completion plan and the merge; the session primer says no cycle is active; CLAUDE.md's start-of-session step no longer points at an active cycle; README and roadmap mark M7 done, and the roadmap's M7 section notes where the build differs from the original plan. This is the last entry of the M7 cycle.
+**Context**: **AI-DLC cycle M7 `--audit` — CLOSED 2026-12-15.**
+
+---

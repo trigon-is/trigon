@@ -309,7 +309,7 @@ Trigon is **pre-release (v0.x)**. The core `claude-code + anthropic + dev/securi
 | M4 | Data mode (LaTeX) | ⏸ Deferred |
 | M5 | OpenCode agent | ✅ Basic (further testing in progress) |
 | M6 | Publication prep (docs, CI, benchmarks) | 🔲 In progress |
-| M7 | Network audit log (`--audit`) | 🔶 Implemented (live-container verification pending) |
+| M7 | Network audit log (`--audit`) | ✅ Done |
 
 Full detail and gate conditions: [docs/v1_milestones_roadmap.md](docs/v1_milestones_roadmap.md).
 
