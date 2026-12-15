@@ -27,6 +27,14 @@ verified from the log (direct-Chromium probe crashed on a script bug, fixed
 in `3946bfa`); gate D was blocked by the LiteLLM image (built 2026-12-13:
 uid 65532 + mandatory master key), fixed with two older litellm faults in
 `0d8255d` (see audit.md). Next: re-run `tests/smoke/audit-batch4.sh`.
+Run 3 (44/49): A/B/C-direct pass; the litellm fix works live (D's summary
+verified zero-egress with the litellm hop). Then fixed: the Playwright MCP's
+stale profile lock (`66f8030`, `--isolated`) and the smoke air-gap session
+quitting on Claude Code's first-run screen (`c573946`). LiteLLM pinned by
+digest (`0a7fc8d`; maintenance notes in CLAUDE.md "Pinned images").
+**Open (not Batch 4, ask the user):** interactive Claude Code under
+`--air-gap` with a fresh settings dir quits on its welcome screen (it checks
+api.anthropic.com).
 
 ### Batch 4 implementation notes (2026-12-14)
 
