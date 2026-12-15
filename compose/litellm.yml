@@ -14,7 +14,9 @@ services:
         condition: service_healthy
 
   litellm:
-    image: ghcr.io/berriai/litellm:main-stable
+    # Reference only — trigon-up.sh generates the real fragment, with the image
+    # pinned by digest (LITELLM_IMAGE_DEFAULT there).
+    image: ghcr.io/berriai/litellm:main-stable@sha256:81d3e9bd0f7f2009b8da0fcf2c047f8b83b1dabbd040e62db613cb43ea597bed
     volumes:
       - ${LITELLM_CONFIG}:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000"]

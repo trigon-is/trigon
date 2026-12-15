@@ -110,3 +110,14 @@ prompt() { PROMPT="$BATS_TEST_TMPDIR/p.md"; echo hi > "$PROMPT"; }
   launch --provider "litellm:$cfg"
   [[ "$output" != *"not readable by other users"* ]]
 }
+
+@test "the sidecar image is pinned by digest, and TRIGON_LITELLM_IMAGE overrides it" {
+  prompt
+  launch --provider ollama
+  frag="$(grep -l '^  litellm:' "$CAP"/*.yml)"
+  grep -Eq '^    image: ghcr\.io/berriai/litellm:main-stable@sha256:[0-9a-f]{64}$' "$frag"
+  rm -f "$CAP"/*.yml
+  TRIGON_LITELLM_IMAGE=example/litellm:test launch --provider ollama
+  frag="$(grep -l '^  litellm:' "$CAP"/*.yml)"
+  grep -qx '    image: example/litellm:test' "$frag"
+}

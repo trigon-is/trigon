@@ -56,6 +56,33 @@ New flag or guard → add a case in `tests/cli/*.bats` (use `--dry-run`, which p
 the compose command and exits before any container starts). New provider → case in
 `tests/test_parse_provider.py`.
 
+## Pinned images (maintain these)
+
+Third-party images are pinned by digest so an upstream rebuild can't break
+Trigon silently (G9). That trades surprise breakage for staleness, so bump them
+on purpose:
+
+| Image | Pinned in | Pinned on |
+|---|---|---|
+| `mitmproxy/mitmproxy:11.1.3` (audit gateway base) | `ARG MITMPROXY_BASE` in `compose/audit/Dockerfile` | 2026-12-14 |
+| `ghcr.io/berriai/litellm:main-stable` (tier-2 sidecar) | `LITELLM_IMAGE_DEFAULT` in `trigon-up.sh` (+ the reference `compose/litellm.yml`) | 2026-12-15 |
+
+- When: every few months, on a security advisory for either project, or when
+  a provider needs a newer LiteLLM.
+- How: `docker buildx imagetools inspect <image:tag>` gives the index digest
+  (use the index, not a per-arch manifest). Update the pin and its date here.
+- Then verify: mitmproxy → `./build.sh --audit-gateway` and the
+  `tests/smoke/audit-batch*.sh` scripts (the addon uses mitmproxy internals:
+  hooks, `ignore_hosts` matching, dns mode). LiteLLM → `tests/smoke/audit-batch4.sh`
+  (gate D starts the sidecar) and a real tier-2 session. Read LiteLLM's release
+  notes for startup changes: the 2026-12-13 build began running as uid 65532 and
+  refusing to start without a master key.
+- Trying a candidate without editing: `TRIGON_LITELLM_IMAGE=<image>` for the
+  launcher; for the gateway, `docker build --build-arg MITMPROXY_BASE=<image>
+  -t <tag> -f compose/audit/Dockerfile compose/audit`, then `TRIGON_AUDIT_IMAGE=<tag>`.
+- Not pinned yet: the agent images' base (`ubuntu:24.04`) and
+  `@anthropic-ai/claude-code@latest` (threat model G9).
+
 ## Conventions
 
 - `#!/usr/bin/env bash`, `set -euo pipefail`, quote expansions, `[[ ]]`.

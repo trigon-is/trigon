@@ -6,6 +6,13 @@ PROVIDERS_DIR="${SCRIPT_DIR}/providers"
 COMPOSE_DIR="${SCRIPT_DIR}/compose"
 LIB_DIR="${SCRIPT_DIR}/lib"
 
+# LiteLLM sidecar image, pinned by digest (threat-model G9): `main-stable` is a
+# moving tag, and its 2026-12-13 rebuild (uid 65532, mandatory master key)
+# broke every tier-2 provider without warning. This is the multi-arch index of
+# that build (upstream revision 029fbcb9). Override: TRIGON_LITELLM_IMAGE.
+# To bump: see "Pinned images" in CLAUDE.md.
+LITELLM_IMAGE_DEFAULT="ghcr.io/berriai/litellm:main-stable@sha256:81d3e9bd0f7f2009b8da0fcf2c047f8b83b1dabbd040e62db613cb43ea597bed"
+
 # Portable mktemp with a .yml suffix: BSD mktemp (macOS) only randomizes a
 # trailing XXXXXX, unlike GNU mktemp's --suffix flag.
 mktemp_yml() {
@@ -531,6 +538,8 @@ if [[ "$PROVIDER_TYPE" == "litellm-proxy" ]]; then
   fi
   export LITELLM_CONFIG
 
+  LITELLM_IMAGE="${TRIGON_LITELLM_IMAGE:-$LITELLM_IMAGE_DEFAULT}"
+
   # Per-session master key: LiteLLM refuses to start without one, and it is the
   # only key the agent gets — the upstream provider key stays in the sidecar
   # (threat-model G2). Both reach litellm by name only, from this environment,
@@ -550,7 +559,7 @@ services:
         condition: service_healthy
 
   litellm:
-    image: ghcr.io/berriai/litellm:main-stable
+    image: ${LITELLM_IMAGE}
     volumes:
       - ${LITELLM_CONFIG}:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000"]
