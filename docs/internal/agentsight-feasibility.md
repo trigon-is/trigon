@@ -1,9 +1,8 @@
 # AgentSight + Trigon — Feasibility Exploration
 
 **Date:** 2026-11-04
-**Status:** exploration, nothing decided. Runc spike under way on `spike/agentsight`
-(2026-12-15): AgentSight v1.0.36 is pinned, and what its source already answers is in
-§9.2. Host results pending. Facts about AgentSight come from its paper and
+**Status:** the runc spike ran on 2026-12-16 (§9). Provisional decision in §9.4: keep
+tool-call logging in Trigon. Sections 1–8 predate the spike. Facts in them about AgentSight come from its paper and
 GitHub docs (sources at the end), not from running it. Items marked *(verify)* are
 inferences or doc gaps that the spike in §7 has to check.
 
@@ -382,22 +381,45 @@ DBs. Usable observations from run 1:
   `mcp-proxy.anthropic.com` and `http-intake.logs.us5.datadoghq.com`: Claude Code's own
   telemetry and MCP proxy traffic. Step 3's comparison should expect them.
 
-**Run 2:** pending (container mode). Results go in the table below.
+**Run 2 (2026-12-16): container mode, valid.** 27 pass, 9 fail, 1 skip, 4 min. Probe
+start-up test (0b) passed. Claude Code 2.1.283 (native ELF) in `claude-code-dev`, model
+`claude-opus-5-5`, OAuth login. The FAILs need reading. Some are script bugs, and one
+PASS was a false positive:
 
 | Step | Result | Notes |
 |---|---|---|
-| 1. Baseline on the host | | |
-| 2. Trigon container, no `--audit` | | |
-| 3. `--audit --audit-decrypt` | | |
-| 4. OpenCode (Bun / BoringSSL) | | |
-| 5. Evasion (informational) | | |
-| 6. Two concurrent sessions | | |
-| 7. Secrets | | |
-| 8. Overhead and stability | | |
+| 1. Baseline on the host | **inconclusive** (script bug) | The host's Claude Code is 1.0.93 and rejects `--no-session-persistence`, so it exited before the recorder attached ("Cannot access binary-path /proc/<pid>/exe"). Says nothing about AgentSight. |
+| 2. Trigon container, no `--audit` | **mostly pass** | `docker://spike-s2` resolved to the native `claude.exe` in the overlay. Plaintext captured: 4 `llm_calls`, all with response bodies. 48 `process_nodes`, all under the agent's PID: `sh`, `curl`, `python3`, `node`, `gohttps`. No foreign processes. **Open:** `tool_calls` had 6 rows but none with the Bash argument `echo tool-<tag>`. Unknown whether the normalised table misses Claude Code's tool calls (e.g. streamed `input_json_delta` fragments) or only stores them differently. The raw tool-use blocks should be in `llm_calls` bodies. |
+| 3. `--audit --audit-decrypt` | **pass** | Plaintext still captured under MITM (the hook sits before encryption). AgentSight's hosts (`api.anthropic.com`, `http-intake.logs.us5.datadoghq.com`) are a subset of the gateway's. The gateway alone has `example.com` (curl, not hooked; AgentSight records it only as an IP `NET_CONNECT`) and `mcp-proxy.anthropic.com`. |
+| 4. OpenCode | not run | Needs `ANTHROPIC_API_KEY`. |
+| 5. Evasion (informational) | **partly a false positive** | The script reported "plaintext=yes (record DB)" for curl, Python, Node and Go. Not true plaintext: the marker URLs are in the probes' **command lines**, which the process probe records (`process_nodes.argv_json`, `audit_events` exec rows), and the DB search covered every table. The real TLS evidence is the raw hooks. With the container's `libssl.so.3` hooked as well, curl and Python plaintext appear; Node (bundled OpenSSL) and static Go do not. Every probe left `NET_CONNECT` rows (curl 7, python3 7, node 1, gohttps 5). Unknown: whether the `claude.exe` hook alone saw anything of curl/Python (expected: no). By-product: command-line capture means a cooperative tool's URLs are visible even without TLS plaintext. |
+| 6. Two concurrent sessions | **fail** (as predicted, §9.2) | Each recorder's DB holds the other session's LLM rows: SSL hits, because the pinned `--binary-path` drops sslsniff's pid filter and both containers run the same `claude.exe` inode. Process rows stayed separate (`-p` works there). The leaked rows carry the other agent's PID, so they can be **filtered out afterwards**, but the other session's plaintext has already been written to this session's DB. |
+| 7. Secrets | **pass** (OAuth only) | Neither the smoke login's nor the host's OAuth access/refresh tokens are in any DB, export or log (full value or middle slice). No `authorization`/`x-api-key` header names stored, no redaction markers needed: the header stripping does it. API-key auth (`x-api-key`) not covered; needs the `ANTHROPIC_API_KEY` run. |
+| 8. Overhead and stability | **stable; tool_calls as step 2** | Recorder up for the whole 15-tool-call session, clean SIGTERM, no drop/lost lines. 16 `llm_calls`, all with responses. Cost: 6.3 s CPU over 34 s wall (≈18 % of one core, incl. 2 s system sampling and stdio capture), 27 MB RSS. Far above the paper's < 3 %, though measured differently (absolute, not relative to the agent). 0 of 15 Bash markers in `tool_calls`: the same open question as step 2. |
 
-### 9.4 Decision
+### 9.4 Decision (provisional)
 
-*(pending: the §7 rule applied to 9.3)*
+The §7 rule: adopt the hypothesis if 1–4 and 6 pass and 7 is solvable; **if 2 or 6 fail,
+keep tool-call logging in Trigon and cite AgentSight as related work.**
+
+- **Step 6 failed**, so by the rule tool-call logging stays a Trigon feature (on the
+  mitmproxy addon, secrets design first, §5), and AgentSight is cited as related work.
+- **This is not a fluke.** It follows from a deliberate upstream choice (pid filter
+  dropped for pinned binaries, for Codex's worker threads). PID filtering after the
+  fact recovers attribution, but not isolation: session A's DB still contains B's
+  prompts. For a pipeline running sessions side by side (JSP), that is the
+  disqualifying property.
+- Two more costs point the same way. On a 22.04 host AgentSight runs only as a
+  privileged container (§9.1). Capture costs ~18 % of a core.
+- **What AgentSight does well**, for the thesis and the survey: plaintext without a
+  CA, unaffected by MITM; exact process trees with command lines, scoped per agent;
+  no OAuth tokens stored. It remains the reference for the *local effects* axis, which
+  Trigon doesn't cover.
+
+Before this is final: re-check step 2's `tool_calls` (if AgentSight doesn't normalise
+Claude Code's tool calls at all, that is a second, independent reason). Optionally
+test whether sslsniff's own `-p` (via `debug ssl … -- -p <pid>`) restores isolation.
+If it does, it's an upstream fix to propose, not a reason to reverse the decision now.
 
 ## Sources
 
