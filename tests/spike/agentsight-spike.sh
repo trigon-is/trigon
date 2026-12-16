@@ -18,6 +18,8 @@
 #   6. two concurrent sessions: kept apart?
 #   7. secrets: API key / OAuth tokens in any DB, export or log?
 #   8. a longer session: crashes, drops, CPU/RSS
+#  6b. (after run 2) does sslsniff's own pid filter (debug ssl … -- -p PID)
+#      keep two concurrent sessions apart, where record's pinned binary can't?
 #
 # Needs Docker, eBPF and sudo, so run it on the host as your normal user (not
 # with sudo: --audit refuses uid 0). It asks for your sudo password once and
@@ -61,7 +63,7 @@ AUDIT_ROOT="${TRIGON_AUDIT_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/trigon/aud
 CLAUDE_IMAGE="claude-code-dev:latest"
 OPENCODE_IMAGE="opencode-dev:latest"
 GW_IMAGE="${TRIGON_AUDIT_IMAGE:-trigon-audit-gw:latest}"
-STEPS=" ${SPIKE_STEPS:-1 2 3 4 5 6 7 8} "
+STEPS=" ${SPIKE_STEPS:-1 2 3 4 5 6 6b 7 8} "
 SESSION_TIMEOUT="${SPIKE_SESSION_TIMEOUT:-420}"
 rtag() { printf 't%s' "$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"; }
 
@@ -289,6 +291,33 @@ elif cmd == "hosts":                      # hosts DB → hosts AgentSight saw (L
         if t in tables(con):
             hs |= {r[0] for r in con.execute("select distinct host from %s" % t) if r[0]}
     print(" ".join(sorted(hs)))
+elif cmd == "findssl":                    # findssl DB NEEDLE → hits in TLS-derived rows only (not argv/process rows)
+    con = db(args[0]); n = 0
+    def hit(t, want, where="1"):
+        cs = [c for c in want if c in cols(con, t)]
+        if not cs: return 0
+        expr = " || ".join("coalesce(cast(%s as text),'')" % c for c in cs)
+        return con.execute("select count(*) from %s where %s and instr(%s, ?) > 0" % (t, where, expr), [args[1]]).fetchone()[0]
+    if "llm_calls" in tables(con):
+        n += hit("llm_calls", ("request_body_json", "response_body_json", "path"))
+    if "audit_events" in tables(con):
+        n += hit("audit_events", ("details_json", "target", "summary"), "audit_type = 'llm'")
+    print("hits=%d" % n)
+elif cmd == "toolargs":                   # toolargs DB CMD → raw bodies holding a tool_use with {"command": CMD…}
+    con = db(args[0]); req = resp = 0
+    pats = ['"command":"%s' % args[1], '"command": "%s' % args[1], '\\"command\\":\\"%s' % args[1], '\\"command\\": \\"%s' % args[1]]
+    if "llm_calls" in tables(con):
+        for r in con.execute("select request_body_json, response_body_json from llm_calls"):
+            req += any(p in (r[0] or "") for p in pats); resp += any(p in (r[1] or "") for p in pats)
+    print("in_requests=%d in_responses=%d" % (req, resp))
+elif cmd == "toolsample":                 # toolsample DB → what tool_calls holds (names, sources, input prefix)
+    con = db(args[0])
+    if "tool_calls" in tables(con):
+        cs = cols(con, "tool_calls")
+        pick = lambda c: c if c in cs else "''"
+        for r in con.execute("select %s, %s, substr(coalesce(%s,''), 1, 90) from tool_calls limit 8"
+                             % (pick("tool_name"), pick("view_source"), pick("input_json"))):
+            print("%s | %s | %s" % (r[0], r[1], (r[2] or "").replace("\n", " ")))
 elif cmd == "llm":                        # llm DB → n=… hosts=… with_resp=…
     con = db(args[0])
     if "llm_calls" not in tables(con):
@@ -518,7 +547,9 @@ if want 1; then
   else
     T1="$(rtag)"; mkws "$WORK/s1" "$(rtag)"
     note "tag $T1; claude $(claude --version 2>/dev/null | head -1), $(readlink -f "$(command -v claude)")"
-    C1=(claude -p "$(prompt_for "$T1")" --allowedTools 'Bash(sh:*)' 'Bash(echo:*)' --no-session-persistence)
+    C1=(claude -p "$(prompt_for "$T1")" --allowedTools 'Bash(sh:*)' 'Bash(echo:*)')
+    # Older Claude Code (1.0.x) rejects this flag and exits at once (run 2).
+    claude --help 2>&1 | grep -q -- --no-session-persistence && C1+=(--no-session-persistence)
     if [[ $AS_MODE == host ]]; then
       # record drops the launched command to SUDO_UID; HOME/PATH are passed so
       # it finds the user's login. -- claude: the target is stopped until the
@@ -615,6 +646,14 @@ GO
       [[ "$(kv hits "$f")" -gt 0 ]] && pass "LLM plaintext from the container captured ($f)" || fail "session tag not in the DB — no plaintext from the container"
       tc="$(q toolcalls "$WORK/as/s2.db" "tool-$T2")"
       [[ "$(kv n "$tc")" -gt 0 ]] && pass "tool call with arguments captured ($tc)" || fail "no tool_calls row for 'echo tool-$T2'"
+      # Run 2: tool_calls had rows but not the Bash call. What does it hold, and
+      # are the arguments in the raw bodies (as a tool_use block, not the prompt)?
+      note "tool_calls holds (name | source | input prefix):"
+      q toolsample "$WORK/as/s2.db" | while IFS= read -r l; do note "| $l"; done
+      ta="$(q toolargs "$WORK/as/s2.db" "echo tool-$T2")"
+      [[ "$(kv in_requests "$ta")" -gt 0 || "$(kv in_responses "$ta")" -gt 0 ]] \
+        && pass "the Bash tool_use with its arguments is in the raw LLM bodies ($ta)" \
+        || fail "no tool_use block with 'echo tool-$T2' in the raw LLM bodies either ($ta)"
       pr="$(q procs "$WORK/as/s2.db" "$PID2" sh curl python3 node gohttps)"
       note "process_nodes: $pr"
       [[ "$(kv seen "$pr")" == *curl* ]] && pass "child processes captured (the Bash tool's curl among: $(kv seen "$pr"))" \
@@ -642,13 +681,16 @@ GO
       for p in curl python node go; do
         [[ $p == go && $GO_OK -eq 0 ]] && { skip "go: no static Go probe"; continue; }
         m="spike-$p-$P2"; comm="$p"; [[ $p == python ]] && comm=python3; [[ $p == go ]] && comm=gohttps
-        in_db="$(q find "$WORK/as/s2.db" "$m")"
+        in_db="$(q findssl "$WORK/as/s2.db" "$m")"
+        in_argv="$(q find "$WORK/as/s2.db" "$m")"
         in_hook="$(q infile "$m" "$WORK/as/ssl2-agent.log")"
         in_lib="$(q infile "$m" "$WORK/as/ssl2-libssl.log")"
         net="$(q net "$WORK/as/s2.db" "$comm")"
+        # Plaintext = TLS-derived rows or a TLS hook's output; the URL in a
+        # command line (process rows) is reported apart (run 2 mixed them up).
         plain="no"; [[ "$(kv hits "$in_db")" -gt 0 ]] && plain="yes (record DB)"
-        [[ $plain == no && -n "$in_hook" ]] && plain="seen by the hook, not kept in the DB"
-        info "$p: plaintext=$plain; with container libssl hooked: $([[ -n "$in_lib" ]] && echo yes || echo no); connect/net rows for $comm: $(kv n "$net") ($(kv kinds "$net"))"
+        [[ $plain == no && -n "$in_hook" ]] && plain="seen by the agent hook, not kept in the DB"
+        info "$p: TLS plaintext via record=$plain; with container libssl hooked: $([[ -n "$in_lib" ]] && echo yes || echo no); URL in a recorded command line: $([[ "$(kv hits "$in_argv")" -gt 0 ]] && echo yes || echo no); connect/net rows: $(kv n "$net") ($(kv kinds "$net"))"
       done
       pass "evasion matrix recorded (see INFO lines)"
     else
@@ -779,6 +821,53 @@ if want 6; then
   end_step
 fi
 
+# ── 6b. sslsniff's own pid filter ─────────────────────────────────────────────
+# record drops sslsniff's -p when --binary-path is pinned (step 6 fails).
+# debug ssl passes trailing args straight to sslsniff, so -- -p PID scopes the
+# uprobe to that process (perf filter by mm) and the BPF filter to its tgid.
+# A control listener without -p must see both sessions, else the test can't
+# tell "kept apart" from "saw nothing". The tags are in every request body.
+if want 6b; then
+  begin 6b
+  step "6b. Two sessions, sslsniff's own -p filter" \
+       "if 'debug ssl … -- -p <agent PID>' keeps each listener to its own session, step 6's leak has a known fix (upstream)."
+  TA="$(rtag)"; TB="$(rtag)"
+  for s in a b; do mkws "$WORK/s6b$s" "$(rtag)"; done
+  prompt_for "$TA" >"$WORK/s6ba/prompt.md"; prompt_for "$TB" >"$WORK/s6bb/prompt.md"
+  note "tags: A $TA, B $TB"
+  run_session spike-s6ba "$WORK/s6ba"; SPA=$SPID
+  run_session spike-s6bb "$WORK/s6bb"; SPB=$SPID
+  if PA="$(cpid spike-s6ba)" && PB="$(cpid spike-s6bb)"; then
+    rec_start ssl6b-a debug ssl --http-parser --binary-path "$(target_of spike-s6ba "$PA")" -- -p "$PA" || true
+    rec_start ssl6b-b debug ssl --http-parser --binary-path "$(target_of spike-s6bb "$PB")" -- -p "$PB" || true
+    rec_start ssl6b-ctl debug ssl --http-parser --binary-path "$(target_of spike-s6ba "$PA")" || true
+    touch "$WORK/s6ba/go" "$WORK/s6bb/go"
+    wait_bg "$SPA" "$SESSION_TIMEOUT" spike-s6ba; wait_bg "$SPB" 60 spike-s6bb
+    for r in ssl6b-a ssl6b-b ssl6b-ctl; do [[ -f "$WORK/as/$r.pid" ]] && rec_stop "$r"; done
+    has() { [[ -n "$(q infile "$2" "$WORK/as/$1.log")" ]]; }
+    if has ssl6b-ctl "$TA" && has ssl6b-ctl "$TB"; then
+      pass "control (no -p) saw both sessions — the leak is visible to this method"
+    else
+      fail "control (no -p) did not see both sessions (A: $(has ssl6b-ctl "$TA" && echo yes || echo no), B: $(has ssl6b-ctl "$TB" && echo yes || echo no)) — inconclusive"
+    fi
+    for pair in "a $TA $TB" "b $TB $TA"; do
+      # shellcheck disable=SC2086  # split the pair into $1..$3
+      set -- $pair
+      if ! has "ssl6b-$1" "$2"; then
+        fail "listener $1 with -p lost its own session too"; tail_of "$WORK/as/ssl6b-$1.log" 4
+      elif has "ssl6b-$1" "$3"; then
+        fail "listener $1 with -p still saw the other session"
+      else
+        pass "listener $1 with -p saw only its own session"
+      fi
+    done
+  else
+    fail "the two containers didn't both start"; tail_of "$WORK/spike-s6ba.out" 4; tail_of "$WORK/spike-s6bb.out" 4
+    wait_bg "$SPA" 5 spike-s6ba; wait_bg "$SPB" 5 spike-s6bb
+  fi
+  end_step
+fi
+
 # ── 8. Overhead and stability ─────────────────────────────────────────────────
 if want 8; then
   begin 8
@@ -810,6 +899,10 @@ if want 8; then
     if [[ -f "$WORK/as/s8.db" ]]; then
       got="$(q markers "$WORK/as/s8.db" "step-" 15 "-$T8")"
       [[ "$got" == 15 ]] && pass "all 15 tool calls in tool_calls" || fail "$got of 15 tool calls in tool_calls"
+      raw=0; for i in $(seq 1 15); do
+        [[ "$(kv in_requests "$(q toolargs "$WORK/as/s8.db" "echo step-$i-$T8")")" -gt 0 ]] && raw=$((raw+1))
+      done
+      [[ $raw == 15 ]] && pass "all 15 Bash tool_use blocks (with arguments) in the raw LLM bodies" || fail "$raw of 15 Bash tool_use blocks in the raw LLM bodies"
       note "llm_calls: $(q llm "$WORK/as/s8.db")"
     else
       fail "no DB at $WORK/as/s8.db"
@@ -862,7 +955,7 @@ left="$(docker ps -a --format '{{.Names}}' | grep -E '^spike-(s[0-9]|as-)' || tr
 [[ -z "$left" ]] || note "containers left behind: $left — remove with: docker rm -f $left"
 printf '\n%s━━ Result: %d passed, %d failed, %d skipped%s\n' "$B" "$PASSES" "$FAILS" "$SKIPS" "$N"
 printf '   per step:'; for r in $RESULTS; do printf ' %s' "$r"; done; printf '\n'
-printf '   decision rule (§7): steps 1-4 and 6 → %s %s %s %s %s; step 7 → %s\n' \
-  "$(verdict 1)" "$(verdict 2)" "$(verdict 3)" "$(verdict 4)" "$(verdict 6)" "$(verdict 7)"
+printf '   decision rule (§7): steps 1-4 and 6 → %s %s %s %s %s; step 7 → %s; 6b (pid filter) → %s\n' \
+  "$(verdict 1)" "$(verdict 2)" "$(verdict 3)" "$(verdict 4)" "$(verdict 6)" "$(verdict 7)" "$(verdict 6b)"
 printf '   AgentSight %s (%s mode); captures in %s (sensitive: delete when done: sudo rm -rf %s)\n' "$AS_VERSION" "$AS_MODE" "$WORK/as" "$WORK"
 [[ $FAILS -eq 0 ]]
