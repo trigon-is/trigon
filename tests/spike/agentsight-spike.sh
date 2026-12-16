@@ -900,7 +900,10 @@ if want 8; then
       got="$(q markers "$WORK/as/s8.db" "step-" 15 "-$T8")"
       [[ "$got" == 15 ]] && pass "all 15 tool calls in tool_calls" || fail "$got of 15 tool calls in tool_calls"
       raw=0; for i in $(seq 1 15); do
-        [[ "$(kv in_requests "$(q toolargs "$WORK/as/s8.db" "echo step-$i-$T8")")" -gt 0 ]] && raw=$((raw+1))
+        # Requests and responses: run 3 found the tool_use only in responses
+        # (likely cause, unverified: request bodies are kept only as a prefix).
+        ta="$(q toolargs "$WORK/as/s8.db" "echo step-$i-$T8")"
+        [[ "$(kv in_requests "$ta")" -gt 0 || "$(kv in_responses "$ta")" -gt 0 ]] && raw=$((raw+1))
       done
       [[ $raw == 15 ]] && pass "all 15 Bash tool_use blocks (with arguments) in the raw LLM bodies" || fail "$raw of 15 Bash tool_use blocks in the raw LLM bodies"
       note "llm_calls: $(q llm "$WORK/as/s8.db")"

@@ -35,14 +35,16 @@ var injection in the launch script.
 
 ## Current state (as of 2026-12-15)
 
-### In progress (2026-12-16): AgentSight runc spike, branch `spike/agentsight`
+### Recent (2026-12-16): AgentSight runc spike done, branch `spike/agentsight`
 
-- Host run 2 is valid (container mode: the host has glibc 2.35, AgentSight needs 2.38+).
-  Results are in §9.3 of `docs/internal/agentsight-feasibility.md`.
-- Step 6 failed as predicted: same-image sessions leak SSL rows into each other's DB.
-  Provisional decision (§9.4): keep tool-call logging in Trigon and cite AgentSight.
-- Open before finalising: why `tool_calls` lacks Claude Code's Bash calls. Script fixes
-  are pending for step 1 (old host claude flag) and the step 5 argv false positive.
+- Results in `docs/internal/agentsight-feasibility.md` §9 (three host runs).
+  Decision in §9.4: tool-call logging stays in Trigon (direction A, §10).
+  AgentSight is related work and the observer for the microVM track (B).
+- Key facts: same-image sessions leak into each other's capture under `record`
+  (fixable: sslsniff's `-p` isolates them, step 6b); AgentSight's `tool_calls` keeps
+  Claude Code's tool names but not the arguments; the release needs glibc ≥ 2.38.
+- Next candidates: design tool-call logging on the audit addon; the Kata probe
+  (§6a step 2); optionally propose a pid/cgroup option for `record` upstream.
 
 ### Recent changes (2026-12-15) — M7 `--audit` merged to `master`; AI-DLC cycle closed
 

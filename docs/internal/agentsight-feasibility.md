@@ -1,8 +1,8 @@
 # AgentSight + Trigon — Feasibility Exploration
 
 **Date:** 2026-11-04
-**Status:** the runc spike ran on 2026-12-16 (§9). Provisional decision in §9.4: keep
-tool-call logging in Trigon. Sections 1–8 predate the spike. Facts in them about AgentSight come from its paper and
+**Status:** runc spike done 2026-12-16 (§9). Decision in §9.4: keep tool-call logging in
+Trigon; AgentSight is related work and the observer for the microVM track (§10). Sections 1–8 predate the spike. Facts in them about AgentSight come from its paper and
 GitHub docs (sources at the end), not from running it. Items marked *(verify)* are
 inferences or doc gaps that the spike in §7 has to check.
 
@@ -397,29 +397,73 @@ PASS was a false positive:
 | 7. Secrets | **pass** (OAuth only) | Neither the smoke login's nor the host's OAuth access/refresh tokens are in any DB, export or log (full value or middle slice). No `authorization`/`x-api-key` header names stored, no redaction markers needed: the header stripping does it. API-key auth (`x-api-key`) not covered; needs the `ANTHROPIC_API_KEY` run. |
 | 8. Overhead and stability | **stable; tool_calls as step 2** | Recorder up for the whole 15-tool-call session, clean SIGTERM, no drop/lost lines. 16 `llm_calls`, all with responses. Cost: 6.3 s CPU over 34 s wall (≈18 % of one core, incl. 2 s system sampling and stdio capture), 27 MB RSS. Far above the paper's < 3 %, though measured differently (absolute, not relative to the agent). 0 of 15 Bash markers in `tool_calls`: the same open question as step 2. |
 
-### 9.4 Decision (provisional)
+**Run 3 (2026-12-16): the open questions.** Steps 1, 2, 5, 8 and a new step **6b**.
 
-The §7 rule: adopt the hypothesis if 1–4 and 6 pass and 7 is solvable; **if 2 or 6 fail,
-keep tool-call logging in Trigon and cite AgentSight as related work.**
+| Step | Result | Notes |
+|---|---|---|
+| 1. Baseline on the host | **plaintext yes; tool call not reached** | Attach mode (`record -p`) captured the host's Claude Code 1.0.93 (Node `cli.js`, auto-discovered `node`): 2 `llm_calls` with prompt and responses. The session then failed with 401 (the host's OAuth token had expired), so no tool call was made. |
+| 2. `tool_calls` | **AgentSight doesn't keep Claude Code's tool arguments** | `tool_calls` had one row per Bash call: `tool_name = Bash`, source `view`, **`input_json = {}`**. AgentSight records *that* a tool ran, not *what with*. The arguments are in the raw `llm_calls` **response** bodies (the streamed `tool_use` block). They were not in the request bodies. The likely cause, unverified: requests are stored only as a prefix (§9.2, 256 KiB per SSL record), and Claude Code puts the replayed history at the end of a large body. |
+| 5. Evasion (corrected) | **as predicted** | Through `record` (hook on `claude.exe`): no TLS plaintext from any child (curl, Python, Node, Go). With the container's `libssl.so.3` hooked as well: curl and Python give plaintext, Node (bundled OpenSSL) and static Go don't. All four leave `NET_CONNECT` rows. All four URLs are visible in the recorded **command lines**, a side channel that only helps when the tool is cooperative. |
+| 6b. sslsniff's own pid filter | **pass: the leak is fixable** | Two concurrent sessions, one `debug ssl … -- -p <agent PID>` listener each, plus an unfiltered control. The control saw both sessions (so the method can see a leak). Each filtered listener saw only its own. Step 6's leak comes from `record` dropping `-p` for pinned binaries, not from a kernel limit. Caveat: `debug ssl` is raw output, without `record`'s DB. With v1.0.36 as shipped, isolation and the session DB don't come together. |
+| 8. Overhead | **same as run 2** | 5.6 s CPU over 32 s (≈ 17.5 % of a core), 26 MB RSS, stable, clean stop. `tool_calls` again 0 of 15 with arguments. The raw-body count (0 of 15) looked only at request bodies, a script bug, fixed since. Step 2 shows the arguments are in the responses. |
 
-- **Step 6 failed**, so by the rule tool-call logging stays a Trigon feature (on the
-  mitmproxy addon, secrets design first, §5), and AgentSight is cited as related work.
-- **This is not a fluke.** It follows from a deliberate upstream choice (pid filter
-  dropped for pinned binaries, for Codex's worker threads). PID filtering after the
-  fact recovers attribution, but not isolation: session A's DB still contains B's
-  prompts. For a pipeline running sessions side by side (JSP), that is the
-  disqualifying property.
-- Two more costs point the same way. On a 22.04 host AgentSight runs only as a
-  privileged container (§9.1). Capture costs ~18 % of a core.
-- **What AgentSight does well**, for the thesis and the survey: plaintext without a
-  CA, unaffected by MITM; exact process trees with command lines, scoped per agent;
-  no OAuth tokens stored. It remains the reference for the *local effects* axis, which
-  Trigon doesn't cover.
+### 9.4 Decision
 
-Before this is final: re-check step 2's `tool_calls` (if AgentSight doesn't normalise
-Claude Code's tool calls at all, that is a second, independent reason). Optionally
-test whether sslsniff's own `-p` (via `debug ssl … -- -p <pid>`) restores isolation.
-If it does, it's an upstream fix to propose, not a reason to reverse the decision now.
+The §7 rule: adopt the hypothesis if 1–4 and 6 pass and 7 is solvable; if 2 or 6 fail,
+keep tool-call logging in Trigon and cite AgentSight as related work.
+
+**Decision: keep tool-call logging in Trigon (direction A in §10). Cite AgentSight as
+related work and keep it as the observer for the microVM track (direction B).**
+
+- **Step 6 failed as shipped, but 6b shows it is fixable.** The leak comes from one
+  upstream choice: `record` drops sslsniff's pid filter for pinned binaries. A
+  `record` option to keep it, or exposing the probe's existing `--cgroup-filter`,
+  would fix it. Worth proposing upstream. Until then, host-level AgentSight with
+  parallel sessions means either leaking or raw output without the DB.
+- **Step 2 removed the main reason to delegate.** The hypothesis (§5) counted on
+  AgentSight's tool-call logging being "ready-made" (§3, benefit 2). For Claude Code it
+  isn't: `tool_calls` keeps the tool name and drops the arguments. Using AgentSight would
+  still mean parsing Anthropic's streamed `tool_use` blocks ourselves. That is the same
+  parser direction A needs, just fed from a different source.
+- **Costs found on the way:** a 22.04 host needs a privileged container (§9.1), about
+  18 % of a core per session, and a fast-moving dependency.
+- **What AgentSight does well**, for the thesis and the survey: plaintext without a CA,
+  unaffected by MITM (step 3); exact per-agent process trees with command lines; no
+  OAuth tokens stored (step 7, OAuth only; API keys untested). It remains the
+  reference for the local-effects axis.
+
+Not run: step 4 (OpenCode) and the API-key variant of step 7. Neither would change the
+decision.
+
+## 10. Direction: tool-call logging in Trigon vs. microVM + in-guest AgentSight
+
+**A — tool-call logging in the gateway.** Extend the `--audit` mitmproxy addon. Under
+`--audit-decrypt` it already sees provider traffic. Parse the `tool_use` blocks
+(Anthropic streaming format first, OpenAI via LiteLLM later) into chained log
+records. Secrets design first.
+
+**B — one session per microVM, AgentSight inside (§6a).** Each session gets its own
+guest kernel and observer, and events stream out over vsock to a host-side chained
+store. The gateway stays outside the VM.
+
+| Perspective | A | B |
+|---|---|---|
+| What is seen | Prompts, responses, tool calls on the wire | The same, plus file opens and processes; no CA needed |
+| Blind spots | Clients refusing the session CA (pinning); nothing inside the container | Agents or tools with their own TLS (step 5: Node, Go: connect only); root in the guest can tamper (mitigated by streaming out live) |
+| Parallel sessions | Fine: one gateway per session | Fine by construction: one kernel and observer per session (the step-6 problem can't arise) |
+| Isolation | Unchanged (shared host kernel) | Large gain: closes threat-model #4 (kernel escape) |
+| Effort | Small, on working code | Large, with open questions: KVM / nested virtualization, Kata with Compose, the gateway's `network_mode` sharing, Playwright, guest images, vsock collector |
+| Dependencies | Own code + mitmproxy | AgentSight (young, monthly releases) + Kata/Firecracker |
+| Platforms | Linux; macOS partly | Linux with KVM only |
+| Cost per session | Proxy overhead | VM memory and start-up + ~18 % of a core (step 8) |
+| Thesis | Tool-call data soon (LA1) | Novel: containment and observation in layers |
+
+**They are not exclusive.** The gateway is outside the VM in B as well, so A's logging
+carries over unchanged and becomes an independent second view: on the wire versus in
+the kernel. The `tool_use` parser A needs is also what B needs on top of AgentSight's
+raw bodies (step 2). **Order:** A now. For B, start with the cheap probe (§6a step 2):
+does a plain Trigon session with `--audit` run under Kata, and what breaks? No
+AgentSight in that probe. B's further steps depend on what breaks.
 
 ## Sources
 
