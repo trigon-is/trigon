@@ -49,9 +49,7 @@ AS_VERSION="v1.0.36"   # 2026-11-26; pinned for the spike
 AS_SHA256_x86_64="d501f5626ac3c132e7071533cc8991e0d07af78554a2b46d0e6d907fed5c831e"
 AS_SHA256_aarch64="95e0c853494d9cbfb6a276ecd398f1b864e5784fe60e1f22be500e2009a2bede"
 GO_IMAGE="${SPIKE_GO_IMAGE:-golang:1.23-alpine}"   # builds the static Go probe (step 5)
-# Container mode only: AgentSight's runner image. ubuntu:24.04 index digest
-# (2026-12-15); libelf for the embedded probes; the docker CLI for docker://.
-RUNNER_BASE="ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+# Container mode only: AgentSight's runner image (pins in agentsight-runner.Dockerfile).
 RUNNER_CLI="${SPIKE_DOCKER_CLI_IMAGE:-docker:27-cli}"
 RUNNER="trigon-spike-agentsight-runner:$AS_VERSION"
 
@@ -142,14 +140,8 @@ if grep -q GLIBC <<<"$asv"; then
   AS_MODE=container
   info "this host's glibc ($(ldd --version 2>/dev/null | head -1 | awk '{print $NF}')) is too old for the release binary — running it in an Ubuntu 24.04 container"
   note "$(head -1 <<<"$asv")"
-  if docker build -q -t "$RUNNER" - >"$WORK/runner-build.log" 2>&1 <<DOCKERFILE
-FROM $RUNNER_CLI AS cli
-FROM $RUNNER_BASE
-RUN apt-get update && apt-get install -y --no-install-recommends libelf1t64 zlib1g ca-certificates \
- && rm -rf /var/lib/apt/lists/*
-COPY --from=cli /usr/local/bin/docker /usr/local/bin/docker
-DOCKERFILE
-  then
+  if docker build -q --build-arg DOCKER_CLI="$RUNNER_CLI" -t "$RUNNER" - \
+       <"$REPO/tests/spike/agentsight-runner.Dockerfile" >"$WORK/runner-build.log" 2>&1; then
     pass "built the runner image $RUNNER"
   else
     fail "could not build the runner image:"; tail -5 "$WORK/runner-build.log"; exit 1
