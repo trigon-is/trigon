@@ -26,6 +26,8 @@ no internal orchestration; pipelines are built outside it. User-facing overview:
 - `agents/<name>/` — Dockerfile + `wrapper.sh` per agent. `modes/<name>/` — package
   lists per mode. `providers/*.yml` — provider definitions (schema: `providers/schema.md`).
 - `lib/*.py` — stdlib-only host helpers (provider parsing, MCP merge, audit summary).
+- `tests/smoke/`, `tests/spike/` — host-only scripts the user runs on the Docker host
+  (PASS/FAIL per step). `tests/spike/` is the AgentSight spike (feasibility doc §9–11).
 - `docs/` — guides (`providers.md`, `agents.md`, `modes.md`, `mcp.md`), the threat
   model, AI-DLC artifacts (`docs/audit/`, rules in `docs/aidlc/`). `docs/internal/`
   holds strategy notes, not user docs.
