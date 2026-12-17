@@ -33,18 +33,55 @@ var injection in the launch script.
 
 ---
 
-## Current state (as of 2026-12-15)
+## Current state (as of 2026-12-17)
 
-### Recent (2026-12-16): AgentSight runc spike done, branch `spike/agentsight`
+### RESUME POINT (2026-12-17): AgentSight spike done, branch `spike/agentsight`, not pushed
 
-- Results in `docs/internal/agentsight-feasibility.md` §9 (three host runs).
-  Decision in §9.4: tool-call logging stays in Trigon (direction A, §10).
-  AgentSight is related work and the observer for the microVM track (B).
-- Key facts: same-image sessions leak into each other's capture under `record`
-  (fixable: sslsniff's `-p` isolates them, step 6b); AgentSight's `tool_calls` keeps
-  Claude Code's tool names but not the arguments; the release needs glibc ≥ 2.38.
-- Next candidates: design tool-call logging on the audit addon; the Kata probe
-  (§6a step 2); optionally propose a pid/cgroup option for `record` upstream.
+- **Branch state:** `spike/agentsight` holds the whole spike, committed and **not
+  pushed**. No PR yet: ask the user before pushing or opening one. `master` is
+  unchanged since the M7 merge. No AI-DLC cycle is active.
+- **What exists** (all in `tests/spike/`, host-only, not part of Trigon itself):
+  - `install-agentsight.sh`: installs the pinned AgentSight v1.0.36 (sha256-checked)
+    to `/usr/local/bin`.
+  - `agentsight-spike.sh`: the §7 spike, steps 1–8 plus 6b; `SPIKE_STEPS="…"` runs a
+    subset.
+  - `agentsight-watch.sh [NAME]`: watch one running Trigon session in AgentSight's
+    local web UI (http://127.0.0.1:7395). `--serve DB` reopens a saved capture.
+    **Untested on the host:** the user hasn't tried it yet.
+  - `agentsight-runner.Dockerfile`: the Ubuntu 24.04 runner both scripts use on old
+    hosts.
+- **Results:** `docs/internal/agentsight-feasibility.md` §9 (three host runs, results
+  tables), §9.4 (decision), §10 (directions A vs B).
+  - **Decision:** tool-call logging stays in Trigon (direction A: parse `tool_use`
+    from provider traffic in the `--audit` addon). AgentSight is related work and the
+    planned in-guest observer for the microVM track (direction B, §6a).
+  - **Why:**
+    - Under `record`, same-image sessions leak plaintext into each other's capture
+      (step 6). The leak is fixable: sslsniff's own `-p` isolates them (6b).
+    - AgentSight's `tool_calls` keeps Claude Code's tool name but stores `{}` for the
+      arguments. They exist only in the raw streamed responses, so we'd write the
+      parser either way.
+- **Host facts:**
+  - The user's Docker host is Ubuntu 22.04 (glibc 2.35, kernel 6.8). The AgentSight
+    release needs glibc ≥ 2.38 for its probes, so the scripts run it in a privileged
+    24.04 container (chosen automatically).
+  - `claude-code-dev` ships Claude Code as a native ELF (`claude.exe`, 2.1.283).
+  - The host's own `claude` is old (1.0.93, nvm) and its OAuth login has expired.
+    Spike step 1 needs `claude /login` on the host.
+- **Open next steps (user to choose):**
+  1. Try `agentsight-watch.sh` (hands-on look at what AgentSight sees).
+  2. Draft upstream text for AgentSight (MIT): an issue/PR for an opt-in `record`
+     option that keeps sslsniff's pid filter with `--binary-path` (a few lines in
+     `build_ssl_args`, `collector/src/cmd_trace.rs`; upstream dropped it for Codex's
+     helper processes), and an issue for empty `tool_calls.input_json` with Claude
+     Code. Draft only; the user decides whether to post. A fork only as a short-term
+     carrier.
+  3. Design tool-call logging in the audit addon (direction A), likely as its own
+     AI-DLC cycle.
+  4. Kata probe (§6a step 2): does a plain Trigon `--audit` session run under Kata?
+  5. Push the branch / open a PR for the spike (ask first).
+- Not run: spike step 4 (OpenCode, needs `ANTHROPIC_API_KEY`) and the API-key
+  variant of the secrets check. Neither would change the decision.
 
 ### Recent changes (2026-12-15) — M7 `--audit` merged to `master`; AI-DLC cycle closed
 

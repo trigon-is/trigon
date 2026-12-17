@@ -465,6 +465,23 @@ raw bodies (step 2). **Order:** A now. For B, start with the cheap probe (§6a s
 does a plain Trigon session with `--audit` run under Kata, and what breaks? No
 AgentSight in that probe. B's further steps depend on what breaks.
 
+## 11. Follow-ups (2026-12-17)
+
+- **Hands-on viewing:** `tests/spike/agentsight-watch.sh [session-name]` attaches the
+  pinned AgentSight to one running Trigon session and serves its built-in UI on
+  `127.0.0.1:7395` (embedded in the binary; no cloud). Captures go to
+  `~/.local/state/trigon/agentsight/` (0700). One session at a time (step 6 leak).
+  Not yet tried on the host.
+- **Upstream candidates** (AgentSight is MIT):
+  1. An opt-in `record` option to keep sslsniff's `-p` when `--binary-path` is
+     pinned. Evidence: step 6b. Upstream's reason for dropping it was Codex's
+     short-lived helper processes, so make it opt-in, not a default change.
+  2. An issue: `tool_calls.input_json` is `{}` for Claude Code 2.1.283 while the raw
+     response holds the `tool_use` input. Attach a minimal capture.
+
+  Prefer upstream to a fork. A local build on 22.04 would also avoid the glibc
+  problem, but needs the Rust/clang/libbpf toolchain.
+
 ## Sources
 
 - Paper: https://arxiv.org/abs/2508.02736
